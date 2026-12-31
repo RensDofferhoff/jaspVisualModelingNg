@@ -5,26 +5,24 @@ Version: 0.1.0
 Authors@R: person("JASP", "Team", email = "info@jasp-stats.org", role = c("aut", "cre"))
 Description: Complete R Next-Generation port of jaspVisualModeling (Flexplot,
     Linear Modeling, Mixed Modeling, and Generalized Linear Modeling) powered by
-    native R stats, MASS, lme4, mgcv, reformulas, jaspNg, jaspGraphsNg, and
-    jaspStatsNg with automatic content-addressed step caching, D11 token safety,
-    preserved factor level ordering, and interactive theme-free Vega-Lite v6
+    native R stats, MASS, lme4, mgcv, jaspNg, jaspGraphsNg, and jaspStatsNg
+    with automatic content-addressed step caching, D11 token safety, preserved
+    factor level ordering, and interactive theme-free Vega-Lite v6
     visualizations.
 License: GPL (>= 3)
 Encoding: UTF-8
 Imports:
-    grDevices,
     jaspGraphsNg,
     jaspNg,
     jaspStatsNg,
     lme4,
     MASS,
     mgcv,
-    reformulas,
-    stats,
-    utils
+    stats
 Suggests:
     jsonlite,
-    testthat
+    testthat,
+    utils
 Config/testthat/edition: 3
 Collate:
     'common.R'

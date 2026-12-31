@@ -1,8 +1,7 @@
 # NEO JASP Flexplot analysis (`flexplot`) — R NG port of Classic `jaspVisualModeling::flexplot`.
-# Supports univariate (histogram/bar), bivariate (scatter + loess/lm/rlm/quadratic/cubic/
-# logistic/poisson/gamma/gam smoothers with SE bands, categorical beeswarm + intervals/boxplot,
-# cat x cat association bars), multivariate color/shape + 1D/2D panels + binned continuous
-# moderators + ghost reference lines + jittering + confidence bands + log/reverse axes.
+# Delegates standard univariate/bivariate/multivariate/ghost/panel rendering to
+# `jaspGraphsNg::jg_render_flexplot()`, extending with Robust/Logistic/Poisson/Gamma/GAM
+# smoothers, grouped/paneled Boxplot intervals, and log/reverse axis transforms.
 
 FlexplotOptions <- jaspNg::jasp_options(
   dependent    = jaspNg::opt_var(default = NULL),
@@ -52,108 +51,34 @@ FlexplotOptions <- jaspNg::jasp_options(
   plot_height  = jaspNg::opt_int(default = 450L, min = 100L, max = 2400L, alias = "plotHeight")
 )
 
-.flexplot_normalize_method <- function(fit_type) {
-  k <- tolower(trimws(as.character(fit_type)[1L]))
-  switch(k,
-    loess      = "loess",
-    smooth     = "loess",
-    regression = "lm",
-    lm         = "lm",
-    linear     = "lm",
-    quadratic  = "quadratic",
-    cubic      = "cubic",
-    robust     = "rlm",
-    rlm        = "rlm",
-    logistic   = "logistic",
-    poisson    = "poisson",
-    gamma      = "gamma",
-    gam        = "gam",
-    none       = "none",
-    "loess"
-  )
-}
-
 .build_flexplot_step <- jaspNg::jasp_step(cache = "auto") %jasp%
-  function(sub,
-           dependent,
-           dep_type_decl,
-           variables,
-           var_types_decl,
-           paneled_vars,
-           panel_types_decl,
-           alpha,
-           jitx,
-           jity,
-           confidence,
-           fit_type,
-           intervals,
-           palette,
-           bw,
-           ghost,
-           n_bins,
-           log_x,
-           log_y,
-           reverse_x,
-           reverse_y,
-           name_x,
-           name_y,
-           name_legend,
-           name_cols,
-           name_rows,
-           width = 600L,
-           height = 450L) {
-    .with_null_pdf({
+  function(sub, dependent, variables, paneled_vars, decl_map,
+           alpha, jitx, jity, confidence, fit_type, intervals, palette, bw, ghost,
+           n_bins, log_x, log_y, reverse_x, reverse_y,
+           name_x, name_y, name_legend, name_cols, name_rows,
+           width = 600L, height = 450L) {
+    jaspNg::jasp_with_sandbox_guards({
       used_cols <- unique(c(dependent, variables, paneled_vars))
-      decl_map <- stats::setNames(rep("", length(used_cols)), used_cols)
-      decl_map[[dependent]] <- as.character(dep_type_decl %||% "")[1L]
-      for (i in seq_along(variables)) {
-        c_nm <- variables[i]
-        if (!nzchar(decl_map[[c_nm]]) && i <= length(var_types_decl)) {
-          decl_map[[c_nm]] <- as.character(var_types_decl[i] %||% "")[1L]
-        }
-      }
-      for (i in seq_along(paneled_vars)) {
-        c_nm <- paneled_vars[i]
-        if (!nzchar(decl_map[[c_nm]]) && i <= length(panel_types_decl)) {
-          decl_map[[c_nm]] <- as.character(panel_types_decl[i] %||% "")[1L]
-        }
-      }
-
       ext <- .vm_extract_complete_df(sub, used_cols, decl_types = decl_map)
       if (nrow(ext$df) == 0L) {
         return(list(error = "No complete observations available for the selected variables."))
       }
 
-      df_work <- ext$df
-      rids <- ext$row_ids
-      display_names <- ext$display_names
-      numeric_cols <- ext$numeric_cols
-      level_orders <- ext$level_orders
-
-      # Coerce numeric columns cleanly (handles numeric-labeled factors when declared scale)
-      for (c_nm in used_cols) {
-        if (isTRUE(numeric_cols[[c_nm]])) {
-          df_work[[c_nm]] <- .vm_coerce_numeric(df_work[[c_nm]], allow_ordinal_labels = TRUE)
-        }
-      }
-
-      dep_is_num <- isTRUE(numeric_cols[[dependent]])
+      dep_is_num <- isTRUE(ext$numeric_cols[[dependent]])
       x_var <- if (length(variables) >= 1L) variables[1L] else ""
-      x_is_num <- if (nzchar(x_var)) isTRUE(numeric_cols[[x_var]]) else FALSE
+      x_is_num <- nzchar(x_var) && isTRUE(ext$numeric_cols[[x_var]])
 
-      # Categorical primary X with Boxplot interval mode
       if (identical(intervals, "Boxplot") && dep_is_num && nzchar(x_var) && !x_is_num) {
-        grp_var <- if (length(variables) >= 2L) variables[2L] else ""
         res <- .vm_build_boxplot_flexplot(
-          df            = df_work,
+          df            = ext$df,
           dependent     = dependent,
           x_var         = x_var,
-          grp_var       = grp_var,
+          grp_var       = if (length(variables) >= 2L) variables[2L] else "",
           paneled_vars  = paneled_vars,
-          display_names = display_names,
-          numeric_cols  = numeric_cols,
-          level_orders  = level_orders,
-          row_ids       = rids,
+          display_names = ext$display_names,
+          numeric_cols  = ext$numeric_cols,
+          level_orders  = ext$level_orders,
+          row_ids       = ext$row_ids,
           alpha         = as.numeric(alpha),
           jitx          = as.numeric(jitx),
           jity          = as.numeric(jity),
@@ -169,32 +94,32 @@ FlexplotOptions <- jaspNg::jasp_options(
           height        = as.integer(height)
         )
       } else {
-        actual_method <- .flexplot_normalize_method(fit_type)
-        jg_fit_type <- if (identical(actual_method, "none")) "None" else "Loess"
-        smoother_cb <- function(x, y, method = actual_method, ci_level = 0.95) {
-          .vm_fit_smoother_1d(x, y, method = actual_method, ci_level = ci_level)
-        }
-        jg_intervals <- if (intervals %in% c("Quartiles", "Standard errors", "Standard deviations")) {
-          intervals
+        ft_key <- tolower(trimws(as.character(fit_type)[1L]))
+        use_ext <- ft_key %in% c("robust", "rlm", "logistic", "poisson", "gamma", "gam")
+        smoother_cb <- if (use_ext) {
+          function(x, y, method = ft_key, ci_level = 0.95) {
+            .vm_fit_extended_smoother(x, y, method = ft_key, ci_level = ci_level)
+          }
         } else {
-          "Quartiles"
+          NULL
         }
+        jg_intervals <- if (intervals %in% c("Quartiles", "Standard errors", "Standard deviations")) intervals else "Quartiles"
 
         res <- jaspGraphsNg::jg_render_flexplot(
-          df            = df_work,
+          df            = ext$df,
           dependent     = dependent,
           variables     = variables,
           paneled_vars  = paneled_vars,
-          display_names = display_names,
-          numeric_cols  = numeric_cols,
-          level_orders  = level_orders,
-          row_ids       = rids,
+          display_names = ext$display_names,
+          numeric_cols  = ext$numeric_cols,
+          level_orders  = ext$level_orders,
+          row_ids       = ext$row_ids,
           selectable    = TRUE,
           alpha         = as.numeric(alpha),
           jitx          = as.numeric(jitx),
           jity          = as.numeric(jity),
           confidence    = isTRUE(confidence),
-          fit_type      = jg_fit_type,
+          fit_type      = if (use_ext) "Loess" else as.character(fit_type),
           intervals     = jg_intervals,
           palette       = as.character(palette),
           bw            = isTRUE(bw),
@@ -213,24 +138,17 @@ FlexplotOptions <- jaspNg::jasp_options(
 
       if (!is.null(res$error)) return(res)
 
-      # Optional log / reverse axis transforms
-      notes <- character(0)
-      y_pos_ok <- dep_is_num && all(df_work[[dependent]] > 0)
-      x_pos_ok <- x_is_num && all(df_work[[x_var]] > 0)
-      if (isTRUE(log_y) && !y_pos_ok) {
-        notes <- c(notes, "Log Y scale omitted because non-positive values are present.")
-      }
-      if (isTRUE(log_x) && nzchar(x_var) && !x_pos_ok) {
-        notes <- c(notes, "Log X scale omitted because non-positive values are present.")
-      }
+      y_pos_ok <- dep_is_num && all(ext$df[[dependent]] > 0)
+      x_pos_ok <- x_is_num && all(ext$df[[x_var]] > 0)
+      notes <- c(
+        if (isTRUE(log_y) && !y_pos_ok) "Log Y scale omitted because non-positive values are present.",
+        if (isTRUE(log_x) && nzchar(x_var) && !x_pos_ok) "Log X scale omitted because non-positive values are present."
+      )
       res$chart <- .vm_apply_axis_transforms(
         res$chart,
-        log_x     = isTRUE(log_x),
-        log_y     = isTRUE(log_y),
-        reverse_x = isTRUE(reverse_x),
-        reverse_y = isTRUE(reverse_y),
-        x_pos_ok  = x_pos_ok,
-        y_pos_ok  = y_pos_ok
+        log_x = isTRUE(log_x), log_y = isTRUE(log_y),
+        reverse_x = isTRUE(reverse_x), reverse_y = isTRUE(reverse_y),
+        x_pos_ok = x_pos_ok, y_pos_ok = y_pos_ok
       )
       res$notes <- notes
       res
@@ -261,73 +179,31 @@ flexplot <- jaspNg::jasp_analysis(
   paneled   <- if (length(opts$paneled_vars) > 2L) opts$paneled_vars[1:2] else opts$paneled_vars
   proj_cols <- unique(c(dep, variables, paneled))
   sub <- data$select(proj_cols)
-
-  dep_type_decl    <- jaspNg::jasp_qml_type(opts, "dependent", default = "") %||% ""
-  var_types_all    <- jaspNg::jasp_qml_types(opts, "variables")
-  var_types_decl   <- if (length(variables) > 0L && length(var_types_all) > 0L) {
-    var_types_all[seq_len(min(length(variables), length(var_types_all)))]
-  } else {
-    character(0)
-  }
-  panel_types_all  <- jaspNg::jasp_qml_types(opts, "paneled_vars")
-  panel_types_decl <- if (length(paneled) > 0L && length(panel_types_all) > 0L) {
-    panel_types_all[seq_len(min(length(paneled), length(panel_types_all)))]
-  } else {
-    character(0)
-  }
+  decl_map <- .vm_build_decl_map(opts, proj_cols, fields = c("dependent", "variables", "paneled_vars"))
 
   out <- .build_flexplot_step(
-    sub              = sub,
-    dependent        = dep,
-    dep_type_decl    = dep_type_decl,
-    variables        = variables,
-    var_types_decl   = var_types_decl,
-    paneled_vars     = paneled,
-    panel_types_decl = panel_types_decl,
-    alpha            = opts$alpha,
-    jitx             = opts$jitx,
-    jity             = opts$jity,
-    confidence       = opts$confidence,
-    fit_type         = opts$type,
-    intervals        = opts$intervals,
-    palette          = opts$palette,
-    bw               = opts$bw,
-    ghost            = if (length(paneled) > 0L) isTRUE(opts$ghost) else FALSE,
-    n_bins           = opts$n_bins,
-    log_x            = opts$log_x,
-    log_y            = opts$log_y,
-    reverse_x        = opts$reverse_x,
-    reverse_y        = opts$reverse_y,
-    name_x           = opts$name_x,
-    name_y           = opts$name_y,
-    name_legend      = opts$name_legend,
-    name_cols        = opts$name_cols,
-    name_rows        = opts$name_rows,
-    width            = opts$plot_width,
-    height           = opts$plot_height
+    sub = sub, dependent = dep, variables = variables, paneled_vars = paneled, decl_map = decl_map,
+    alpha = opts$alpha, jitx = opts$jitx, jity = opts$jity, confidence = opts$confidence,
+    fit_type = opts$type, intervals = opts$intervals, palette = opts$palette, bw = opts$bw,
+    ghost = length(paneled) > 0L && isTRUE(opts$ghost), n_bins = opts$n_bins,
+    log_x = opts$log_x, log_y = opts$log_y, reverse_x = opts$reverse_x, reverse_y = opts$reverse_y,
+    name_x = opts$name_x, name_y = opts$name_y, name_legend = opts$name_legend,
+    name_cols = opts$name_cols, name_rows = opts$name_rows,
+    width = opts$plot_width, height = opts$plot_height
   )
 
   if (!is.null(out$error)) {
-    report$callout(
-      id      = "flexplot_err",
-      content = as.character(out$error),
-      level   = "warning",
-      title   = "Flexplot"
-    )
+    report$callout(id = "flexplot_err", content = as.character(out$error), level = "warning", title = "Flexplot")
   } else {
-    cap <- "Fife, D. A. (2022). Flexplot: Graphically-based data analysis. Psychological Methods, 27(4):477-496."
-    if (length(out$notes) > 0L) {
-      cap <- paste(c(cap, out$notes), collapse = " ")
-    }
+    cap <- paste(c(
+      "Fife, D. A. (2022). Flexplot: Graphically-based data analysis. Psychological Methods, 27(4):477-496.",
+      out$notes
+    ), collapse = " ")
     report$plot(
-      id            = "flexplot_main",
-      title         = "Flexplot",
-      spec_or_chart = out$chart,
-      caption       = cap,
-      width         = out$width,
-      height        = out$height
+      id = "flexplot_main", title = "Flexplot",
+      spec_or_chart = out$chart, caption = cap,
+      width = out$width, height = out$height
     )
   }
-
   report
 }

@@ -1,45 +1,23 @@
-# Shared statistical, data coercion, D11 aliasing, and smoother helpers for `jaspVisualModelingNg`.
+# Shared statistical, data coercion, D11 aliasing, model-curve, and extended smoother helpers
+# for `jaspVisualModelingNg`.
 
 `%||%` <- function(a, b) if (is.null(a)) b else a
 
-# Execute an expression under a null PDF device guard if needed so Rplots.pdf is never written.
-.with_null_pdf <- function(expr) {
-  before <- grDevices::dev.list()
-  grDevices::pdf(NULL)
-  null_dev <- grDevices::dev.cur()
-  on.exit({
-    cur_list <- grDevices::dev.list()
-    if (null_dev %in% cur_list) {
-      try(grDevices::dev.off(which = null_dev), silent = TRUE)
+# Build a deterministic col -> QML measurement-type map via `jaspNg::jasp_qml_type_map()`.
+.vm_build_decl_map <- function(opts, cols, fields = c("dependent", "variables"), forced = NULL) {
+  cols <- unique(as.character(cols))
+  cols <- cols[!is.na(cols) & nzchar(cols)]
+  out <- stats::setNames(rep("", length(cols)), cols)
+  for (f in fields) {
+    mp <- jaspNg::jasp_qml_type_map(opts, f)
+    for (nm in intersect(names(mp), cols)) {
+      if (!nzchar(out[[nm]])) out[[nm]] <- mp[[nm]]
     }
-    after <- grDevices::dev.list()
-    leaked <- setdiff(after, before)
-    for (d in leaked) {
-      try(grDevices::dev.off(which = d), silent = TRUE)
-    }
-  }, add = TRUE)
-  force(expr)
-}
-
-# Convert scalar numeric NA (not NaN) to NULL so JSON emits blank cell `null`.
-.clean_num <- function(x) {
-  if (is.null(x) || length(x) == 0L) return(NULL)
-  v <- as.numeric(x)[1L]
-  if (is.nan(v)) return(NaN)
-  if (is.na(v)) return(NULL)
-  v
-}
-
-.clean_int <- function(x) {
-  if (is.null(x) || length(x) == 0L) return(NULL)
-  v <- suppressWarnings(as.numeric(x)[1L])
-  if (is.na(v) || !is.finite(v)) return(NULL)
-  as.integer(round(v))
-}
-
-.vm_safe_col_meta <- function(ds_or_view, col) {
-  if (is.null(col) || !nzchar(col)) return(NULL)
-  tryCatch(ds_or_view$column_meta(col), error = function(e) NULL)
+  }
+  for (nm in intersect(names(forced), cols)) {
+    out[[nm]] <- as.character(forced[[nm]])[1L]
+  }
+  out
 }
 
 .vm_is_numeric_col <- function(vec, meta = NULL, decl_type = "", allow_ordinal_labels = FALSE) {
@@ -48,21 +26,17 @@
   if (decl %in% c("scale", "continuous", "numeric")) {
     if (is.numeric(vec) || is.integer(vec)) return(TRUE)
     if (is.factor(vec) || is.character(vec)) {
-      non_na <- as.character(vec)
-      non_na <- trimws(non_na[!is.na(non_na) & nzchar(trimws(non_na))])
+      non_na <- trimws(as.character(vec))
+      non_na <- non_na[!is.na(non_na) & nzchar(non_na)]
       if (length(non_na) > 0L) {
-        parsed <- suppressWarnings(as.numeric(non_na))
-        return(all(is.finite(parsed)))
+        return(all(is.finite(suppressWarnings(as.numeric(non_na)))))
       }
     }
   }
   if (!is.null(meta) && is.list(meta)) {
     m <- tolower(trimws(as.character(meta$measure %||% "")[1L]))
     if (m %in% c("nominal", "ordinal", "unstructured")) {
-      if (isTRUE(allow_ordinal_labels) && (is.numeric(vec) || is.integer(vec))) {
-        return(TRUE)
-      }
-      return(FALSE)
+      return(isTRUE(allow_ordinal_labels) && (is.numeric(vec) || is.integer(vec)))
     }
     if (identical(m, "scale")) {
       return((is.numeric(vec) || is.integer(vec)) && !is.factor(vec))
@@ -71,46 +45,14 @@
   (is.numeric(vec) || is.integer(vec)) && !is.factor(vec)
 }
 
-#' Coerce a column to numeric float, safely parsing numeric-labeled factors/ordinals when
-#' `allow_ordinal_labels = TRUE` (never returning internal factor integer codes).
-.vm_coerce_numeric <- function(vec, meta = NULL, allow_ordinal_labels = TRUE) {
-  if (is.null(vec) || length(vec) == 0L) return(numeric(0))
-  if (is.numeric(vec) || is.integer(vec)) {
-    if (is.factor(vec)) {
-      if (!isTRUE(allow_ordinal_labels)) return(rep(NA_real_, length(vec)))
-      return(jaspNg::jasp_to_numeric(vec))
-    }
-    return(as.numeric(vec))
-  }
-  if (is.logical(vec)) return(as.numeric(vec))
-  if (is.factor(vec) || is.character(vec)) {
-    if (!isTRUE(allow_ordinal_labels)) return(rep(NA_real_, length(vec)))
-    return(jaspNg::jasp_to_numeric(vec))
-  }
-  suppressWarnings(as.numeric(vec))
-}
-
-#' Return canonical JASP factor level order (never alphabetically scrambling explicit factor levels).
-.vm_ordered_levels <- function(vec, observed_only = TRUE) {
-  jaspNg::jasp_factor_levels(vec, observed_only = observed_only)
-}
-
-#' Coerce a vector to an unordered factor preserving canonical JASP factor level order.
-.vm_coerce_factor <- function(vec, levels = NULL) {
-  lvls <- if (is.null(levels)) .vm_ordered_levels(vec, observed_only = TRUE) else as.character(levels)
-  f <- jaspNg::jasp_to_factor(vec, levels = lvls, ordered = FALSE)
-  attr(f, "contrasts") <- NULL
-  f
-}
-
 # Mode level for reference profiles (most frequent level; tie-break by canonical factor order).
 .vm_mode_level <- function(vec, levels_ord) {
   s <- as.character(vec)
-  cnts <- vapply(levels_ord, function(lv) sum(s == lv), integer(1L))
-  levels_ord[which.max(cnts)]
+  levels_ord[which.max(vapply(levels_ord, function(lv) sum(s == lv), integer(1L)))]
 }
 
 #' Extract complete finite rows and column metadata from a projected `jasp_dataset_view`.
+#' Numeric columns are coerced to double via `jaspNg::jasp_to_numeric()`.
 .vm_extract_complete_df <- function(sub, cols, decl_types = character(0), allow_ordinal_labels_for = character(0)) {
   used_cols <- unique(as.character(cols))
   used_cols <- used_cols[!is.na(used_cols) & nzchar(used_cols)]
@@ -132,11 +74,8 @@
         decl_map[[nm]] <- as.character(decl_types[[nm]] %||% "")[1L]
       }
     } else {
-      for (i in seq_along(used_cols)) {
-        if (i <= length(decl_types)) {
-          decl_map[[used_cols[i]]] <- as.character(decl_types[i] %||% "")[1L]
-        }
-      }
+      n_m <- min(length(used_cols), length(decl_types))
+      decl_map[seq_len(n_m)] <- as.character(decl_types[seq_len(n_m)])
     }
   }
 
@@ -147,39 +86,38 @@
 
   numeric_cols <- stats::setNames(
     vapply(used_cols, function(c_nm) {
-      meta <- .vm_safe_col_meta(sub, c_nm)
-      allow_ord <- c_nm %in% allow_ordinal_labels_for
-      .vm_is_numeric_col(df_raw[[c_nm]], meta = meta, decl_type = decl_map[[c_nm]], allow_ordinal_labels = allow_ord)
+      meta <- tryCatch(sub$column_meta(c_nm), error = function(e) NULL)
+      .vm_is_numeric_col(
+        df_raw[[c_nm]], meta = meta, decl_type = decl_map[[c_nm]],
+        allow_ordinal_labels = c_nm %in% allow_ordinal_labels_for
+      )
     }, logical(1L)),
     used_cols
   )
 
-  # Preserve pre-filter factor level orders before dropping rows
+  # Preserve pre-filter canonical factor level orders and coerce numeric columns once
   level_orders <- list()
-  for (c_nm in used_cols) {
-    if (!isTRUE(numeric_cols[[c_nm]])) {
-      level_orders[[c_nm]] <- .vm_ordered_levels(df_raw[[c_nm]], observed_only = TRUE)
-    }
-  }
-
+  num_cache <- list()
   keep <- rep(TRUE, nrow(df_raw))
   for (c_nm in used_cols) {
     v <- df_raw[[c_nm]]
     if (isTRUE(numeric_cols[[c_nm]])) {
-      vn <- .vm_coerce_numeric(v, allow_ordinal_labels = TRUE)
+      vn <- jaspNg::jasp_to_numeric(v)
+      num_cache[[c_nm]] <- vn
       keep <- keep & !is.na(vn) & is.finite(vn)
     } else {
-      vs <- as.character(v)
-      keep <- keep & !is.na(v) & nzchar(vs)
+      level_orders[[c_nm]] <- jaspNg::jasp_factor_levels(v, observed_only = TRUE)
+      keep <- keep & !is.na(v) & nzchar(as.character(v))
     }
   }
 
   df_out <- df_raw[keep, used_cols, drop = FALSE]
   rids <- as.integer(df_raw[["__row_id"]][keep])
 
-  # Update observed level orders after complete-case filtering, keeping original order
   for (c_nm in used_cols) {
-    if (!isTRUE(numeric_cols[[c_nm]])) {
+    if (isTRUE(numeric_cols[[c_nm]])) {
+      df_out[[c_nm]] <- num_cache[[c_nm]][keep]
+    } else {
       obs <- unique(as.character(df_out[[c_nm]]))
       orig_ord <- level_orders[[c_nm]]
       level_orders[[c_nm]] <- c(orig_ord[orig_ord %in% obs], setdiff(obs, orig_ord))
@@ -195,16 +133,133 @@
   )
 }
 
-# Pure-R histogram bin counts (never opens a graphics device / never leaks Rplots.pdf)
-.vm_hist_counts <- function(x, edges) {
-  arr <- as.numeric(x)
-  arr <- arr[is.finite(arr)]
-  nb <- max(0L, length(edges) - 1L)
-  if (nb == 0L) return(integer(0))
-  if (length(arr) == 0L) return(integer(nb))
-  idx <- findInterval(arr, edges, rightmost.closed = TRUE, all.inside = FALSE)
-  idx <- idx[idx >= 1L & idx <= nb]
-  as.integer(tabulate(idx, nbins = nb))
+#' Build a safe aliased modeling `data.frame`, `jasp_alias_map`, `valid_vars`, and `xlevels_map`.
+.vm_prepare_aliased_model_df <- function(df_raw, dependent, y_vec, variables,
+                                         numeric_cols, level_orders,
+                                         extra_factors = character(0)) {
+  used_cols <- unique(c(dependent, extra_factors, variables))
+  amap <- jaspNg::jasp_alias_map(used_cols, prefix = "vm_")
+  y_safe <- amap$to_safe[[dependent]]
+  df_mod <- data.frame(row.names = seq_len(nrow(df_raw)))
+  df_mod[[y_safe]] <- y_vec
+
+  xlevels_map <- list()
+  for (ef in extra_factors) {
+    lvls <- level_orders[[ef]] %||% jaspNg::jasp_factor_levels(df_raw[[ef]], observed_only = TRUE)
+    es <- amap$to_safe[[ef]]
+    df_mod[[es]] <- jaspNg::jasp_to_factor(df_raw[[ef]], levels = lvls)
+    xlevels_map[[es]] <- lvls
+  }
+
+  valid_vars <- character(0)
+  for (v in setdiff(variables, extra_factors)) {
+    vs <- amap$to_safe[[v]]
+    if (isTRUE(numeric_cols[[v]])) {
+      df_mod[[vs]] <- jaspNg::jasp_to_numeric(df_raw[[v]])
+      valid_vars <- c(valid_vars, v)
+    } else {
+      lvls <- level_orders[[v]]
+      if (length(lvls) < 2L) next
+      df_mod[[vs]] <- jaspNg::jasp_to_factor(df_raw[[v]], levels = lvls)
+      xlevels_map[[vs]] <- lvls
+      valid_vars <- c(valid_vars, v)
+    }
+  }
+
+  list(
+    amap        = amap,
+    y_safe      = y_safe,
+    df_mod      = df_mod,
+    valid_vars  = valid_vars,
+    xlevels_map = xlevels_map
+  )
+}
+
+# Base reference profile: numeric predictors at sample mean, categorical predictors at modal level.
+.vm_reference_row <- function(df_mod, variables, amap, numeric_cols, level_orders) {
+  ref <- df_mod[1L, , drop = FALSE]
+  for (v in variables) {
+    vs <- amap$to_safe[[v]]
+    if (isTRUE(numeric_cols[[v]])) {
+      ref[[vs]] <- jaspStatsNg::js_safe_mean(df_mod[[vs]])
+    } else {
+      lvls_v <- level_orders[[v]]
+      ref[[vs]] <- factor(.vm_mode_level(df_mod[[vs]], lvls_v), levels = lvls_v)
+    }
+  }
+  ref
+}
+
+#' Precompute response-scale model curves across up to 4 Flexplot variables (X, group, col, row).
+.vm_compute_model_curves <- function(fit, df_mod, variables, amap, numeric_cols, level_orders) {
+  if (length(variables) == 0L) return(NULL)
+  x_var <- variables[1L]
+  if (!isTRUE(numeric_cols[[x_var]])) return(NULL)
+  x_safe <- amap$to_safe[[x_var]]
+  x_vals <- df_mod[[x_safe]]
+  x_min <- min(x_vals); x_max <- max(x_vals)
+  if (!is.finite(x_min) || !is.finite(x_max) || x_max <= x_min) return(NULL)
+  x_grid <- seq(x_min, x_max, length.out = 80L)
+
+  bin_or_lvls <- function(orig_col) {
+    if (!nzchar(orig_col)) {
+      return(list(labels = "__all__", reps = list(`__all__` = NULL), is_num = FALSE))
+    }
+    sc <- amap$to_safe[[orig_col]]
+    if (isTRUE(numeric_cols[[orig_col]])) {
+      bn <- jaspGraphsNg::jg_bin_continuous(df_mod[[sc]], n_bins = 3L)
+      reps <- stats::setNames(vapply(bn$labels, function(bl) {
+        sub_v <- df_mod[[sc]][bn$values == bl]
+        if (length(sub_v) > 0L) stats::median(sub_v) else mean(df_mod[[sc]])
+      }, numeric(1L)), bn$labels)
+      return(list(labels = bn$labels, reps = as.list(reps), is_num = TRUE))
+    }
+    lvls <- level_orders[[orig_col]]
+    list(labels = lvls, reps = stats::setNames(as.list(lvls), lvls), is_num = FALSE)
+  }
+
+  grp_var <- if (length(variables) >= 2L) variables[2L] else ""
+  col_var <- if (length(variables) >= 3L) variables[3L] else ""
+  row_var <- if (length(variables) >= 4L) variables[4L] else ""
+
+  g_info <- bin_or_lvls(grp_var)
+  c_info <- bin_or_lvls(col_var)
+  r_info <- bin_or_lvls(row_var)
+  base_row <- .vm_reference_row(df_mod, variables, amap, numeric_cols, level_orders)
+
+  set_mod_col <- function(nd, var_nm, info, lbl) {
+    if (!nzchar(var_nm)) return(nd)
+    sc <- amap$to_safe[[var_nm]]
+    nd[[sc]] <- if (info$is_num) {
+      rep(info$reps[[lbl]], nrow(nd))
+    } else {
+      factor(rep(lbl, nrow(nd)), levels = level_orders[[var_nm]])
+    }
+    nd
+  }
+
+  use_resp <- inherits(fit, "glm") || inherits(fit, "gam")
+  curves <- list()
+  for (rl in r_info$labels) {
+    for (cl in c_info$labels) {
+      for (gl in g_info$labels) {
+        nd <- base_row[rep(1L, length(x_grid)), , drop = FALSE]
+        nd[[x_safe]] <- x_grid
+        nd <- set_mod_col(nd, grp_var, g_info, gl)
+        nd <- set_mod_col(nd, col_var, c_info, cl)
+        nd <- set_mod_col(nd, row_var, r_info, rl)
+        yh <- tryCatch(
+          suppressWarnings(as.numeric(
+            if (use_resp) stats::predict(fit, newdata = nd, type = "response") else stats::predict(fit, newdata = nd)
+          )),
+          error = function(e) rep(NA_real_, length(x_grid))
+        )
+        ok <- is.finite(yh)
+        if (any(ok)) curves[[paste(rl, cl, gl, sep = "|")]] <- list(x = x_grid[ok], y = yh[ok])
+      }
+    }
+  }
+  curves
 }
 
 #' Parse JASP QML `interactions` (with optional `polynoms` or `randeff2` rowComponent flags)
@@ -228,23 +283,18 @@
     logical(0)
   }
 
-  # Handle data.frame from jsonlite::fromJSON
   if (is.data.frame(items)) {
-    row_list <- vector("list", nrow(items))
-    for (ri in seq_len(nrow(items))) {
-      row_list[[ri]] <- as.list(items[ri, , drop = FALSE])
-    }
-    items <- row_list
+    items <- lapply(seq_len(nrow(items)), function(ri) as.list(items[ri, , drop = FALSE]))
+  } else if (is.character(items) && length(items) > 0L) {
+    items <- as.list(items)
+  } else if (is.list(items) && !is.null(names(items)) && any(c("components", "value") %in% names(items))) {
+    items <- list(items)
   }
-
-  parsed <- list()
-  seen <- character(0)
 
   extract_comps <- function(raw_c) {
     u <- jaspNg::jasp_unwrap_qml_recursive(raw_c)
     if (is.null(u) || length(u) == 0L) return(character(0))
-    if (is.list(u)) u <- unlist(u, recursive = TRUE, use.names = FALSE)
-    s <- as.character(u)
+    s <- as.character(unlist(u, recursive = TRUE, use.names = FALSE))
     s <- s[!is.na(s) & nzchar(s)]
     if (length(s) == 1L && !(s %in% vars) && grepl("[:*\u00d7]", s)) {
       s <- trimws(strsplit(s, "[:*\u00d7]", perl = TRUE)[[1L]])
@@ -254,56 +304,36 @@
     s
   }
 
+  parsed <- list()
+  seen <- character(0)
   if (is.list(items) && length(items) > 0L) {
-    # Single record object `list(components = ..., polynoms = ...)` vs list of records
-    if (!is.null(names(items)) && any(c("components", "value") %in% names(items))) {
-      items <- list(items)
-    }
     for (idx in seq_along(items)) {
       item <- items[[idx]]
-      comps <- character(0)
-      flag_v <- FALSE
+      flag_v <- if (idx <= length(pflags)) isTRUE(pflags[idx]) else FALSE
       if (is.list(item) && !is.null(names(item))) {
         comps <- extract_comps(item$components %||% item$value)
         if (!is.null(item[[flag_key]])) {
-          fv <- jaspNg::jasp_unwrap_scalar(item[[flag_key]])
-          if (is.list(fv)) fv <- unlist(fv, use.names = FALSE)
+          fv <- unlist(jaspNg::jasp_unwrap_scalar(item[[flag_key]]), use.names = FALSE)
           flag_v <- isTRUE(suppressWarnings(as.logical(fv)[1L]))
-        } else if (idx <= length(pflags)) {
-          flag_v <- isTRUE(pflags[idx])
         }
       } else {
         comps <- extract_comps(item)
-        if (idx <= length(pflags)) flag_v <- isTRUE(pflags[idx])
       }
       if (length(comps) == 0L) next
       sig <- paste(comps, collapse = "\x1f")
       if (sig %in% seen) {
-        # Merge TRUE flag if duplicate appears
-        pos_s <- match(sig, seen)
-        if (isTRUE(flag_v)) parsed[[pos_s]]$flag <- TRUE
+        if (isTRUE(flag_v)) parsed[[match(sig, seen)]]$flag <- TRUE
         next
       }
       seen <- c(seen, sig)
       parsed[[length(parsed) + 1L]] <- list(components = comps, flag = flag_v)
     }
-  } else if (is.character(items) && length(items) > 0L) {
-    for (idx in seq_along(items)) {
-      comps <- extract_comps(items[idx])
-      if (length(comps) == 0L) next
-      sig <- paste(comps, collapse = "\x1f")
-      if (sig %in% seen) next
-      seen <- c(seen, sig)
-      flag_v <- if (idx <= length(pflags)) isTRUE(pflags[idx]) else FALSE
-      parsed[[length(parsed) + 1L]] <- list(components = comps, flag = flag_v)
-    }
   }
 
   if (length(parsed) == 0L) {
-    for (i in seq_along(vars)) {
-      flag_v <- if (i <= length(pflags)) isTRUE(pflags[i]) else FALSE
-      parsed[[i]] <- list(components = vars[i], flag = flag_v)
-    }
+    parsed <- lapply(seq_along(vars), function(i) {
+      list(components = vars[i], flag = i <= length(pflags) && isTRUE(pflags[i]))
+    })
   }
   parsed
 }
@@ -311,116 +341,54 @@
 # Canonical scalar CAS key for parsed interaction terms
 .vm_terms_cas_key <- function(parsed_terms) {
   if (length(parsed_terms) == 0L) return("")
-  parts <- vapply(parsed_terms, function(t) {
+  paste(vapply(parsed_terms, function(t) {
     paste0(paste(t$components, collapse = "*"), "|", if (isTRUE(t$flag)) "1" else "0")
-  }, character(1L))
-  paste(parts, collapse = ";")
+  }, character(1L)), collapse = ";")
 }
 
-# Decode a single formula term piece (e.g. `vm_1`, `I(vm_1^2)`, `s(vm_1, k = 5)`) into clean display text
-.vm_format_formula_piece <- function(piece, amap, display_names) {
-  s <- trimws(as.character(piece)[1L])
-  if (!nzchar(s)) return("")
-  if (identical(s, "(Intercept)")) return("(Intercept)")
-
-  resolve_safe <- function(tok) {
-    tok_clean <- gsub("`", "", tok, fixed = TRUE)
-    orig <- jaspNg::jasp_safe_lookup(amap$to_orig, tok_clean, default = tok_clean)
-    jaspNg::jasp_safe_lookup(display_names, orig, default = jaspNg::jasp_decode(orig))
-  }
-
-  # Polynomial `I(vm_1^2)`
-  m_poly <- regexec("^I\\(\\s*`?([^`^\\s)]+)`?\\s*\\^\\s*([0-9]+)\\s*\\)$", s, perl = TRUE)
-  reg_poly <- regmatches(s, m_poly)[[1L]]
-  if (length(reg_poly) == 3L) {
-    return(paste0(resolve_safe(reg_poly[2L]), "^", reg_poly[3L]))
-  }
-
-  # GAM smooth `s(vm_1, ...)`
-  m_gam <- regexec("^s\\(\\s*`?([^`,\\s)]+)`?.*\\)$", s, perl = TRUE)
-  reg_gam <- regmatches(s, m_gam)[[1L]]
-  if (length(reg_gam) == 2L) {
-    return(paste0("s(", resolve_safe(reg_gam[2L]), ")"))
-  }
-
-  # Plain aliased variable
-  s_clean <- gsub("`", "", s, fixed = TRUE)
-  if (s_clean %in% names(amap$to_orig)) {
-    return(resolve_safe(s_clean))
-  }
-
-  jaspNg::jasp_decode(jaspNg::jasp_decode_aliases(s, amap, data = display_names))
-}
-
-#' Format a formula term label (e.g., `vm_1:vm_2`, `I(vm_1^2)`) with ` × ` separators and display names.
-.vm_format_term_label <- function(term_label, amap, display_names) {
-  s <- as.character(term_label)[1L]
-  if (identical(s, "(Intercept)")) return("(Intercept)")
-  parts <- strsplit(s, ":", fixed = TRUE)[[1L]]
-  formatted <- vapply(parts, .vm_format_formula_piece, character(1L),
-                      amap = amap, display_names = display_names)
-  paste(formatted, collapse = " \u00d7 ")
-}
-
-#' Format a single `model.matrix` coefficient name cleanly using `xlevels` + `amap` + `display_names`.
-#' Never produces raw `vm_2Level` or leaked D11 tokens.
-.vm_format_coef_label <- function(coef_name, xlevels, amap, display_names) {
-  s <- as.character(coef_name)[1L]
+#' Format a formula term or `model.matrix` coefficient label cleanly using `xlevels`, `amap`,
+#' `display_names`, and `jaspNg::jasp_decode_model_term()`.
+.vm_format_model_label <- function(label, amap, display_names, xlevels = NULL) {
+  s <- as.character(label)[1L]
   if (identical(s, "(Intercept)")) return("(Intercept)")
 
   safe_keys <- names(amap$to_orig)
   safe_keys <- safe_keys[order(nchar(safe_keys), decreasing = TRUE)]
 
+  resolve_disp <- function(sk) {
+    orig <- jaspNg::jasp_safe_lookup(amap$to_orig, sk, default = sk)
+    jaspNg::jasp_safe_lookup(display_names, orig, default = jaspNg::jasp_decode(orig))
+  }
+
   fmt_part <- function(part) {
     p <- gsub("`", "", trimws(part), fixed = TRUE)
-    # Polynomial `I(vm_1^2)`
+    if (!nzchar(p)) return("")
+    if (p %in% safe_keys) return(resolve_disp(p))
+
     m_poly <- regexec("^I\\(\\s*([^\\^\\s)]+)\\s*\\^\\s*([0-9]+)\\s*\\)$", p, perl = TRUE)
     reg_poly <- regmatches(p, m_poly)[[1L]]
-    if (length(reg_poly) == 3L) {
-      orig <- jaspNg::jasp_safe_lookup(amap$to_orig, reg_poly[2L], default = reg_poly[2L])
-      disp <- jaspNg::jasp_safe_lookup(display_names, orig, default = jaspNg::jasp_decode(orig))
-      return(paste0(disp, "^", reg_poly[3L]))
-    }
-    # Exact match to numeric alias
-    if (p %in% safe_keys) {
-      orig <- amap$to_orig[[p]]
-      return(jaspNg::jasp_safe_lookup(display_names, orig, default = jaspNg::jasp_decode(orig)))
-    }
-    # Factor dummy: `<safe_alias><level>`
-    for (sk in safe_keys) {
-      if (startsWith(p, sk)) {
-        lv <- substr(p, nchar(sk) + 1L, nchar(p))
-        xlv <- xlevels[[sk]]
-        if (!is.null(xlv) && lv %in% xlv) {
-          orig <- amap$to_orig[[sk]]
-          disp <- jaspNg::jasp_safe_lookup(display_names, orig, default = jaspNg::jasp_decode(orig))
-          ref_lv <- xlv[1L]
-          return(sprintf("%s (%s - %s)", disp, lv, ref_lv))
+    if (length(reg_poly) == 3L) return(paste0(resolve_disp(reg_poly[2L]), "^", reg_poly[3L]))
+
+    m_gam <- regexec("^s\\(\\s*([^`,\\s)]+).*\\)$", p, perl = TRUE)
+    reg_gam <- regmatches(p, m_gam)[[1L]]
+    if (length(reg_gam) == 2L) return(paste0("s(", resolve_disp(reg_gam[2L]), ")"))
+
+    # Factor dummy with contrast reference level (also handles numeric-labeled levels like "0"/"1")
+    if (!is.null(xlevels)) {
+      for (sk in safe_keys) {
+        if (startsWith(p, sk)) {
+          lv <- substr(p, nchar(sk) + 1L, nchar(p))
+          xlv <- xlevels[[sk]]
+          if (!is.null(xlv) && lv %in% xlv) {
+            return(sprintf("%s (%s - %s)", resolve_disp(sk), lv, xlv[1L]))
+          }
         }
       }
     }
-    # Fallback longest-prefix match
-    for (sk in safe_keys) {
-      if (startsWith(p, sk) && nchar(p) > nchar(sk)) {
-        lv <- substr(p, nchar(sk) + 1L, nchar(p))
-        orig <- amap$to_orig[[sk]]
-        disp <- jaspNg::jasp_safe_lookup(display_names, orig, default = jaspNg::jasp_decode(orig))
-        return(sprintf("%s (%s)", disp, lv))
-      }
-    }
-    jaspNg::jasp_decode(jaspNg::jasp_decode_aliases(p, amap, data = display_names))
+    jaspNg::jasp_decode_model_term(p, alias_map = amap, data = display_names, sep = " \u00d7 ")
   }
 
-  parts <- strsplit(s, ":", fixed = TRUE)[[1L]]
-  paste(vapply(parts, fmt_part, character(1L)), collapse = " \u00d7 ")
-}
-
-#' Exact BIC-based Bayes Factor matching Classic `bf.bic(full, reduced)`:
-#' `exp((BIC_reduced - BIC_full) / 2)` (> 1 favors full model).
-.vm_bf_bic <- function(bic_full, bic_reduced) {
-  bf <- suppressWarnings(exp((as.numeric(bic_reduced) - as.numeric(bic_full)) / 2.0))
-  if (is.na(bf) || is.nan(bf)) return(NA_real_)
-  bf
+  paste(vapply(strsplit(s, ":", fixed = TRUE)[[1L]], fmt_part, character(1L)), collapse = " \u00d7 ")
 }
 
 #' Five-number quantiles of `abs(pred_full - pred_reduced)` matching `model.comparison()`.
@@ -433,201 +401,109 @@
   stats::quantile(d, probs = c(0.0, 0.25, 0.50, 0.75, 1.0), names = TRUE)
 }
 
-#' Scale-safe 1D smoother supporting loess, lm/regression, quadratic, cubic,
-#' robust (MASS::rlm), gam (mgcv::gam), logistic, poisson, gamma, and none.
-#' Returns `list(x = numeric(), y = numeric(), lo = numeric(), hi = numeric())` or `NULL`.
-.vm_fit_smoother_1d <- function(x, y, method = "loess", ci_level = 0.95, n_grid = 80L, span = 0.75) {
-  x_arr <- as.numeric(x)
-  y_arr <- as.numeric(y)
-  if (length(x_arr) != length(y_arr)) return(NULL)
+.vm_pred_diff_note <- function(pq) {
+  if (length(pq) == 5L && all(is.finite(pq))) {
+    sprintf(
+      "Predicted difference quantiles (Full vs. Baseline): Min = %.3f, Q1 = %.3f, Median = %.3f, Q3 = %.3f, Max = %.3f.",
+      pq[1L], pq[2L], pq[3L], pq[4L], pq[5L]
+    )
+  } else {
+    NULL
+  }
+}
+
+.vm_select_row_cols <- function(rows, cols) {
+  keys <- vapply(cols, function(c) c$key, character(1L))
+  lapply(rows, function(r) r[keys])
+}
+
+#' Extended Flexplot 1D smoothers not built into `jaspGraphsNg::jg_render_flexplot`:
+#' logistic, poisson, gamma, robust (`MASS::rlm`), and GAM (`mgcv::gam`), with LM fallback.
+.vm_fit_extended_smoother <- function(x, y, method, ci_level = 0.95, n_grid = 80L) {
+  x_arr <- as.numeric(x); y_arr <- as.numeric(y)
   ok <- is.finite(x_arr) & is.finite(y_arr)
-  x_arr <- x_arr[ok]
-  y_arr <- y_arr[ok]
+  x_arr <- x_arr[ok]; y_arr <- y_arr[ok]
   n <- length(x_arr)
   if (n < 2L) return(NULL)
-
-  x_min <- min(x_arr)
-  x_max <- max(x_arr)
+  x_min <- min(x_arr); x_max <- max(x_arr)
   if (!is.finite(x_min) || !is.finite(x_max) || x_max <= x_min) return(NULL)
 
   m <- tolower(trimws(as.character(method)[1L]))
-  if (identical(m, "none")) return(NULL)
-
   x_grid <- seq(x_min, x_max, length.out = as.integer(n_grid))
-  n_uniq <- length(unique(x_arr))
-  x_mid <- 0.5 * (x_min + x_max)
-  x_half <- 0.5 * (x_max - x_min)
-  xs <- (x_arr - x_mid) / x_half
-  xg <- (x_grid - x_mid) / x_half
+  xs <- (x_arr - 0.5 * (x_min + x_max)) / (0.5 * (x_max - x_min))
+  xg <- (x_grid - 0.5 * (x_min + x_max)) / (0.5 * (x_max - x_min))
   z_crit <- stats::qnorm(0.5 + 0.5 * ci_level)
 
-  # GLM smoothers stay on original y scale (binary / count / positive)
-  if (identical(m, "logistic")) {
-    uniq_y <- sort(unique(y_arr))
-    yb <- if (all(uniq_y %in% c(0, 1))) {
-      y_arr
-    } else if (length(uniq_y) == 2L) {
-      as.numeric(y_arr == uniq_y[2L])
+  # Unified GLM smoothers (logistic / poisson / gamma) on original y scale
+  if (m %in% c("logistic", "poisson", "gamma")) {
+    yg <- y_arr
+    fam <- if (identical(m, "logistic")) {
+      uniq_y <- sort(unique(y_arr))
+      if (length(uniq_y) != 2L) return(NULL)
+      if (!all(uniq_y %in% c(0, 1))) yg <- as.numeric(y_arr == uniq_y[2L])
+      stats::binomial(link = "logit")
+    } else if (identical(m, "poisson")) {
+      if (any(y_arr < 0)) return(NULL)
+      stats::poisson(link = "log")
     } else {
-      return(NULL)
+      if (any(y_arr <= 0)) return(NULL)
+      stats::Gamma(link = "log")
     }
+    inv_fn <- if (identical(m, "logistic")) stats::plogis else function(e) exp(pmin(e, 50.0))
     return(tryCatch({
-      fit <- suppressWarnings(stats::glm(yb ~ xs, family = stats::binomial(link = "logit")))
+      fit <- suppressWarnings(stats::glm(yg ~ xs, family = fam))
       pr <- suppressWarnings(stats::predict(fit, newdata = data.frame(xs = xg), type = "link", se.fit = TRUE))
-      eta <- as.numeric(pr$fit)
-      se_e <- as.numeric(pr$se.fit)
-      se_e[!is.finite(se_e)] <- 0.0
+      eta <- as.numeric(pr$fit); se_e <- as.numeric(pr$se.fit); se_e[!is.finite(se_e)] <- 0.0
       if (!all(is.finite(eta))) return(NULL)
-      list(
-        x  = x_grid,
-        y  = stats::plogis(eta),
-        lo = stats::plogis(eta - z_crit * se_e),
-        hi = stats::plogis(eta + z_crit * se_e)
-      )
+      list(x = x_grid, y = inv_fn(eta), lo = inv_fn(eta - z_crit * se_e), hi = inv_fn(eta + z_crit * se_e))
     }, error = function(e) NULL))
   }
 
-  if (identical(m, "poisson")) {
-    if (any(y_arr < 0)) return(NULL)
-    return(tryCatch({
-      fit <- suppressWarnings(stats::glm(y_arr ~ xs, family = stats::poisson(link = "log")))
-      pr <- suppressWarnings(stats::predict(fit, newdata = data.frame(xs = xg), type = "link", se.fit = TRUE))
-      eta <- as.numeric(pr$fit)
-      se_e <- as.numeric(pr$se.fit)
-      se_e[!is.finite(se_e)] <- 0.0
-      if (!all(is.finite(eta))) return(NULL)
-      list(
-        x  = x_grid,
-        y  = exp(pmin(eta, 50.0)),
-        lo = exp(pmin(eta - z_crit * se_e, 50.0)),
-        hi = exp(pmin(eta + z_crit * se_e, 50.0))
-      )
-    }, error = function(e) NULL))
-  }
-
-  if (identical(m, "gamma")) {
-    if (any(y_arr <= 0)) return(NULL)
-    return(tryCatch({
-      fit <- suppressWarnings(stats::glm(y_arr ~ xs, family = stats::Gamma(link = "log")))
-      pr <- suppressWarnings(stats::predict(fit, newdata = data.frame(xs = xg), type = "link", se.fit = TRUE))
-      eta <- as.numeric(pr$fit)
-      se_e <- as.numeric(pr$se.fit)
-      se_e[!is.finite(se_e)] <- 0.0
-      if (!all(is.finite(eta))) return(NULL)
-      list(
-        x  = x_grid,
-        y  = exp(pmin(eta, 50.0)),
-        lo = exp(pmin(eta - z_crit * se_e, 50.0)),
-        hi = exp(pmin(eta + z_crit * se_e, 50.0))
-      )
-    }, error = function(e) NULL))
-  }
-
-  # Rescale Y to O(1) for numerical stability on continuous smoothers
+  # Rescale Y to O(1) for numerical stability on continuous smoothers (rlm / gam)
   y_mid <- jaspStatsNg::js_safe_mean(y_arr)
   if (!is.finite(y_mid)) y_mid <- 0.5 * (min(y_arr) + max(y_arr))
   y_sc <- max(abs(y_arr - y_mid))
   if (!is.finite(y_sc) || y_sc == 0.0) {
-    y_const <- rep(y_mid, length(x_grid))
-    return(list(x = x_grid, y = y_const, lo = y_const, hi = y_const))
+    yc <- rep(y_mid, length(x_grid))
+    return(list(x = x_grid, y = yc, lo = yc, hi = yc))
   }
   ys <- (y_arr - y_mid) / y_sc
 
   if (m %in% c("rlm", "robust")) {
-    rlm_res <- tryCatch({
+    res <- tryCatch({
       fit_r <- suppressWarnings(MASS::rlm(ys ~ xs))
-      b <- as.numeric(stats::coef(fit_r))
-      V <- stats::vcov(fit_r)
       Xg <- cbind(1.0, xg)
-      fv <- as.numeric(Xg %*% b)
-      se_v <- sqrt(pmax(0.0, rowSums((Xg %*% V) * Xg)))
+      fv <- as.numeric(Xg %*% as.numeric(stats::coef(fit_r)))
+      se_v <- sqrt(pmax(0.0, rowSums((Xg %*% stats::vcov(fit_r)) * Xg)))
       se_v[!is.finite(se_v)] <- 0.0
-      df_r <- max(1L, n - 2L)
-      crit <- stats::qt(0.5 + 0.5 * ci_level, df = df_r)
+      hw <- stats::qt(0.5 + 0.5 * ci_level, df = max(1L, n - 2L)) * se_v * y_sc
       yh <- y_mid + fv * y_sc
-      hw <- crit * se_v * y_sc
       list(x = x_grid, y = yh, lo = yh - hw, hi = yh + hw)
     }, error = function(e) NULL)
-    if (!is.null(rlm_res)) return(rlm_res)
-    m <- "lm"
+    if (!is.null(res)) return(res)
   }
 
-  if (identical(m, "gam")) {
-    if (n >= 6L && n_uniq >= 4L) {
-      k_gam <- min(10L, max(3L, n_uniq - 1L))
-      gam_res <- tryCatch({
-        df_g <- data.frame(ys = ys, xs = xs)
-        fit_g <- suppressWarnings(mgcv::gam(ys ~ s(xs, k = k_gam), data = df_g))
-        pr <- suppressWarnings(stats::predict(fit_g, newdata = data.frame(xs = xg), se.fit = TRUE))
-        fv <- as.numeric(pr$fit)
-        se_v <- as.numeric(pr$se.fit)
-        se_v[!is.finite(se_v)] <- 0.0
-        if (!all(is.finite(fv))) return(NULL)
-        df_g <- max(1.0, fit_g$df.residual)
-        crit <- stats::qt(0.5 + 0.5 * ci_level, df = df_g)
-        yh <- y_mid + fv * y_sc
-        hw <- crit * se_v * y_sc
-        list(x = x_grid, y = yh, lo = yh - hw, hi = yh + hw)
-      }, error = function(e) NULL)
-      if (!is.null(gam_res)) return(gam_res)
-    }
-    m <- "loess"
+  if (identical(m, "gam") && n >= 6L && length(unique(x_arr)) >= 4L) {
+    k_gam <- min(10L, max(3L, length(unique(x_arr)) - 1L))
+    res <- tryCatch({
+      fit_g <- suppressWarnings(mgcv::gam(ys ~ s(xs, k = k_gam), data = data.frame(ys = ys, xs = xs)))
+      pr <- suppressWarnings(stats::predict(fit_g, newdata = data.frame(xs = xg), se.fit = TRUE))
+      fv <- as.numeric(pr$fit); se_v <- as.numeric(pr$se.fit); se_v[!is.finite(se_v)] <- 0.0
+      if (!all(is.finite(fv))) return(NULL)
+      hw <- stats::qt(0.5 + 0.5 * ci_level, df = max(1.0, fit_g$df.residual)) * se_v * y_sc
+      yh <- y_mid + fv * y_sc
+      list(x = x_grid, y = yh, lo = yh - hw, hi = yh + hw)
+    }, error = function(e) NULL)
+    if (!is.null(res)) return(res)
   }
 
-  if (m %in% c("loess", "smooth")) {
-    if (n >= 4L && n_uniq >= 3L) {
-      deg_l <- if (n >= 6L && n_uniq >= 4L) 2L else 1L
-      lo_res <- tryCatch({
-        fit_lo <- suppressWarnings(stats::loess(
-          ys ~ xs,
-          span = span,
-          degree = deg_l,
-          control = stats::loess.control(surface = "direct")
-        ))
-        pr <- suppressWarnings(stats::predict(fit_lo, newdata = data.frame(xs = xg), se = TRUE))
-        fv <- as.numeric(pr$fit)
-        se_v <- as.numeric(pr$se.fit)
-        df_l <- as.numeric(pr$df)
-        if (!is.finite(df_l) || df_l < 1.0) df_l <- max(1.0, n - 3.0)
-        if (all(is.finite(fv))) {
-          se_v[!is.finite(se_v)] <- 0.0
-          crit <- stats::qt(0.5 + 0.5 * ci_level, df = df_l)
-          yh <- y_mid + fv * y_sc
-          hw <- crit * se_v * y_sc
-          list(x = x_grid, y = yh, lo = yh - hw, hi = yh + hw)
-        } else {
-          NULL
-        }
-      }, error = function(e) NULL)
-      if (!is.null(lo_res)) return(lo_res)
-    }
-    m <- "lm"
-  }
-
-  deg <- 1L
-  if (identical(m, "quadratic")) deg <- min(2L, n_uniq - 1L)
-  if (identical(m, "cubic")) deg <- min(3L, n_uniq - 1L)
-
-  df_fit <- data.frame(ys = ys, xs = xs)
-  form_lm <- if (deg <= 1L) {
-    ys ~ xs
-  } else if (deg == 2L) {
-    ys ~ xs + I(xs^2)
-  } else {
-    ys ~ xs + I(xs^2) + I(xs^3)
-  }
-  fit_lm <- suppressWarnings(stats::lm(form_lm, data = df_fit))
+  # Scale-safe linear fallback when rlm/gam cannot fit
+  fit_lm <- suppressWarnings(stats::lm(ys ~ xs, data = data.frame(ys = ys, xs = xs)))
   pr <- suppressWarnings(stats::predict(fit_lm, newdata = data.frame(xs = xg), se.fit = TRUE))
   fv <- as.numeric(pr$fit)
   if (!all(is.finite(fv))) return(NULL)
+  se_v <- as.numeric(pr$se.fit); se_v[!is.finite(se_v)] <- 0.0
   yh <- y_mid + fv * y_sc
-  if (n <= deg + 1L) {
-    return(list(x = x_grid, y = yh, lo = yh, hi = yh))
-  }
-  se_v <- as.numeric(pr$se.fit)
-  se_v[!is.finite(se_v)] <- 0.0
-  df_res <- max(1L, as.integer(fit_lm$df.residual))
-  crit <- stats::qt(0.5 + 0.5 * ci_level, df = df_res)
-  hw <- crit * se_v * y_sc
+  hw <- if (n > 2L) stats::qt(0.5 + 0.5 * ci_level, df = max(1L, as.integer(fit_lm$df.residual))) * se_v * y_sc else 0.0
   list(x = x_grid, y = yh, lo = yh - hw, hi = yh + hw)
 }
