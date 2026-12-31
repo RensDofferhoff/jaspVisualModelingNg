@@ -1,0 +1,8 @@
+# Generated for jaspVisualModelingNg
+
+export(MODULE)
+export(flexplot)
+export(glinmod)
+export(linmod)
+export(mixedmod)
+importFrom(jaspNg,"%jasp%")

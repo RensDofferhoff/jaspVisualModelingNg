@@ -1,0 +1,15 @@
+{
+  "protocol_version": 2,
+  "runner": "r-ng",
+  "runtime": "r-ng",
+  "name": "jaspVisualModelingNg",
+  "package": "jaspVisualModelingNg",
+  "version": "0.1.0",
+  "minJaspVersion": "0.96.0",
+  "analyses": [
+    "flexplot",
+    "linmod",
+    "mixedmod",
+    "glinmod"
+  ]
+}
