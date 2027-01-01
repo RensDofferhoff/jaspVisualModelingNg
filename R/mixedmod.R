@@ -48,6 +48,127 @@ MixedmodOptions <- jaspNg::jasp_options(
   list(r2_marg = var_fixed / denom, r2_cond = (var_fixed + var_rand) / denom, var_resid = var_resid)
 }
 
+# Scale-invariant Satterthwaite denominator degrees of freedom for an `lme4::lmerMod`
+# fit (matching `lmerTest` / `jasp_stats.lmm` without requiring extra packages).
+.mixedmod_satterthwaite_df <- function(fit, fml, df_mod, reml, ctrl) {
+  vcov_beta <- as.matrix(stats::vcov(fit))
+  p <- nrow(vcov_beta)
+  n_obs <- nrow(df_mod)
+  fallback_df <- rep(max(as.numeric(n_obs - p), 1.0), p)
+  if (p == 0L) return(numeric(0))
+
+  theta <- as.numeric(lme4::getME(fit, "theta"))
+  sigma_hat <- as.numeric(stats::sigma(fit))
+  m <- length(theta)
+  if (m == 0L || !is.finite(sigma_hat) || sigma_hat <= 0) {
+    return(fallback_df)
+  }
+
+  devfun <- tryCatch(
+    suppressMessages(suppressWarnings(
+      lme4::lmer(fml, data = df_mod, REML = isTRUE(reml), control = ctrl, devFunOnly = TRUE)
+    )),
+    error = function(e) NULL
+  )
+  if (!is.function(devfun)) return(fallback_df)
+
+  reml_flag <- isTRUE(reml)
+  k <- m + 1L
+  # Dimensionless parameterization vp = c(theta, s) with sigma = s * sigma_hat.
+  # Omitting the constant df_r * log(2 * pi * sigma_hat^2) keeps the Hessian
+  # and Satterthwaite df invariant to rescaling of y or X.
+  vp0 <- c(theta, 1.0)
+  h <- vapply(seq_len(k), function(i) 1e-4 * max(1.0, abs(vp0[i])), numeric(1L))
+  sigma2_hat <- sigma_hat^2
+
+  devfun_vp <- function(vp) {
+    th <- vp[seq_len(m)]
+    s_sq <- vp[k]^2
+    devfun(th)
+    env <- environment(devfun)
+    n_ev <- nrow(env$pp$V)
+    pwrss_rel <- (env$resp$wrss() + env$pp$sqrL(1)) / sigma2_hat
+    if (!reml_flag) {
+      return(as.numeric(env$pp$ldL2() + pwrss_rel / s_sq + n_ev * log(s_sq)))
+    }
+    RX <- env$pp$RX()
+    df_r <- n_ev - ncol(RX)
+    as.numeric(
+      env$pp$ldL2() +
+        2.0 * as.numeric(determinant(RX, logarithm = TRUE)$modulus) +
+        pwrss_rel / s_sq +
+        df_r * log(s_sq)
+    )
+  }
+
+  f0 <- tryCatch(devfun_vp(vp0), error = function(e) NA_real_)
+  if (!is.finite(f0)) return(fallback_df)
+
+  H <- matrix(0.0, nrow = k, ncol = k)
+  for (i in seq_len(k)) {
+    ei <- numeric(k); ei[i] <- h[i]
+    fp <- tryCatch(devfun_vp(vp0 + ei), error = function(e) NA_real_)
+    fm <- tryCatch(devfun_vp(vp0 - ei), error = function(e) NA_real_)
+    H[i, i] <- (fp - 2.0 * f0 + fm) / (h[i]^2)
+    if (i < k) {
+      for (j in (i + 1L):k) {
+        ej <- numeric(k); ej[j] <- h[j]
+        fpp <- tryCatch(devfun_vp(vp0 + ei + ej), error = function(e) NA_real_)
+        fpm <- tryCatch(devfun_vp(vp0 + ei - ej), error = function(e) NA_real_)
+        fmp <- tryCatch(devfun_vp(vp0 - ei + ej), error = function(e) NA_real_)
+        fmm <- tryCatch(devfun_vp(vp0 - ei - ej), error = function(e) NA_real_)
+        val <- (fpp - fpm - fmp + fmm) / (4.0 * h[i] * h[j])
+        H[i, j] <- val
+        H[j, i] <- val
+      }
+    }
+  }
+  H <- 0.5 * (H + t(H))
+  if (any(!is.finite(H))) return(fallback_df)
+
+  eig <- eigen(H, symmetric = TRUE)
+  max_eig <- max(abs(eig$values))
+  if (!is.finite(max_eig) || max_eig <= 0) return(fallback_df)
+  tol <- max(1e-8, 1e-9 * max_eig)
+  pos <- eig$values > tol
+  if (!any(pos)) return(fallback_df)
+  V_pos <- eig$vectors[, pos, drop = FALSE]
+  cov_vp <- 2.0 * (V_pos %*% (t(V_pos) / eig$values[pos]))
+
+  diag_unscaled <- function(th) {
+    devfun(th)
+    RXi <- as.matrix(environment(devfun)$pp$RXi())
+    rowSums(RXi^2)
+  }
+
+  u0 <- tryCatch(diag_unscaled(theta), error = function(e) NULL)
+  if (is.null(u0) || length(u0) != p || any(!is.finite(u0))) return(fallback_df)
+
+  # Relative gradient R[j, i] = (d u_j / d theta_i) / u_j; R[j, k] = 2 (exact wrt s = 1)
+  R_mat <- matrix(0.0, nrow = p, ncol = k)
+  for (i in seq_len(m)) {
+    ei <- numeric(m); ei[i] <- h[i]
+    up <- tryCatch(diag_unscaled(theta + ei), error = function(e) NULL)
+    um <- tryCatch(diag_unscaled(theta - ei), error = function(e) NULL)
+    if (is.null(up) || is.null(um) || length(up) != p || length(um) != p) return(fallback_df)
+    ok <- u0 > 0
+    R_mat[ok, i] <- (up[ok] - um[ok]) / (2.0 * h[i] * u0[ok])
+  }
+  R_mat[, k] <- 2.0
+
+  dfs <- numeric(p)
+  for (j in seq_len(p)) {
+    rj <- R_mat[j, ]
+    denom <- as.numeric(crossprod(rj, cov_vp %*% rj))
+    if (is.finite(denom) && denom > 1e-18 && is.finite(u0[j]) && u0[j] > 0) {
+      dfs[j] <- max(2.0 / denom, 1.0)
+    } else {
+      dfs[j] <- fallback_df[j]
+    }
+  }
+  dfs
+}
+
 .fit_mixedmod_step <- jaspNg::jasp_step(cache = "auto") %jasp%
   function(sub, dependent, variables, rvar, decl_map, terms_key, parsed_terms, reml) {
     jaspNg::jasp_with_sandbox_guards({
@@ -102,6 +223,7 @@ MixedmodOptions <- jaspNg::jasp_options(
       if (is.list(fit_base) && !inherits(fit_base, "merMod")) return(fit_base)
 
       is_same_as_base <- length(fixed_parts) == 0L && length(rand_slopes) == 0L
+      fml_used <- if (is_same_as_base) fml_base else fml_full
       fit <- if (is_same_as_base) {
         fit_base
       } else {
@@ -111,7 +233,8 @@ MixedmodOptions <- jaspNg::jasp_options(
             "Random slope(s) could not be estimated (", f_try$error,
             "); refitted with random intercept only."
           ))
-          run_lmer(stats::as.formula(sprintf("%s ~ %s + (1 | %s)", y_safe, fixed_rhs, g_safe), env = baseenv()))
+          fml_used <- stats::as.formula(sprintf("%s ~ %s + (1 | %s)", y_safe, fixed_rhs, g_safe), env = baseenv())
+          run_lmer(fml_used)
         } else {
           f_try
         }
@@ -156,17 +279,34 @@ MixedmodOptions <- jaspNg::jasp_options(
       }
       pred_q <- .vm_pred_diff_quantiles(stats::fitted(full_ml), stats::fitted(base_ml))
 
-      # ── Fixed Effects Table ──
+      # ── Fixed Effects Table (Satterthwaite df, t-based p-values & 95% CI) ──
       fe_mat <- summary(fit, correlation = FALSE)$coefficients
-      fe_rows <- lapply(rownames(fe_mat), function(rn) {
-        est_f <- as.numeric(fe_mat[rn, "Estimate"])
-        se_f  <- as.numeric(fe_mat[rn, "Std. Error"])
-        t_f   <- as.numeric(fe_mat[rn, "t value"])
+      fe_dfs <- .mixedmod_satterthwaite_df(fit, fml_used, df_mod, reml = isTRUE(reml), ctrl = ctrl)
+      if (length(fe_dfs) != nrow(fe_mat)) {
+        fe_dfs <- rep(max(as.numeric(n_obs - nrow(fe_mat)), 1.0), nrow(fe_mat))
+      }
+      fe_rns <- rownames(fe_mat)
+      fe_rows <- lapply(seq_len(nrow(fe_mat)), function(idx) {
+        rn    <- fe_rns[idx]
+        est_f <- as.numeric(fe_mat[idx, "Estimate"])
+        se_f  <- as.numeric(fe_mat[idx, "Std. Error"])
+        df_f  <- as.numeric(fe_dfs[idx])
+        t_f   <- as.numeric(fe_mat[idx, "t value"])
+        p_f   <- if (is.finite(t_f) && is.finite(df_f) && df_f > 0) {
+          2.0 * stats::pt(-abs(t_f), df = df_f)
+        } else {
+          NA_real_
+        }
+        crit  <- if (is.finite(df_f) && df_f > 0) stats::qt(0.975, df = df_f) else stats::qnorm(0.975)
         list(
-          var = .vm_format_model_label(rn, amap, display_names, xlevels = xlevels_map),
-          est = est_f, sterr = se_f, t = t_f,
-          p = jaspNg::jasp_cell_num(2.0 * stats::pnorm(-abs(t_f))),
-          lwr = est_f - 1.96 * se_f, upr = est_f + 1.96 * se_f
+          var   = .vm_format_model_label(rn, amap, display_names, xlevels = xlevels_map),
+          est   = est_f,
+          sterr = se_f,
+          df    = jaspNg::jasp_cell_num(df_f),
+          t     = t_f,
+          p     = jaspNg::jasp_cell_num(p_f),
+          lwr   = est_f - crit * se_f,
+          upr   = est_f + crit * se_f
         )
       })
 
@@ -366,14 +506,18 @@ mixedmod <- jaspNg::jasp_analysis(
         jaspNg::jasp_col("var",   "Variable",       "string"),
         jaspNg::jasp_col("est",   "Estimate",       "number"),
         jaspNg::jasp_col("sterr", "Standard Error", "number"),
+        jaspNg::jasp_col("df",    "df",             "number"),
         jaspNg::jasp_col("t",     "t-statistic",    "number"),
-        jaspNg::jasp_col("lwr",   "Lower",          "number", overtitle = "95% Wald CI"),
-        jaspNg::jasp_col("upr",   "Upper",          "number", overtitle = "95% Wald CI"),
+        jaspNg::jasp_col("lwr",   "Lower",          "number", overtitle = "95% CI"),
+        jaspNg::jasp_col("upr",   "Upper",          "number", overtitle = "95% CI"),
         jaspNg::jasp_col("p",     "p",              "pvalue")
       ),
       rows      = fit$fe_rows,
       footnotes = jaspNg::jasp_make_footnotes(
-        "Confidence intervals and p-values use the asymptotic normal (Wald) approximation from lme4 t-statistics.",
+        sprintf(
+          "Denominator degrees of freedom, p-values, and 95%% confidence intervals use the Satterthwaite approximation (%s).",
+          if (isTRUE(fit$reml_used)) "REML" else "ML"
+        ),
         prefix = "mixedmod_fe_fn"
       )
     )

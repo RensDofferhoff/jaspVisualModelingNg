@@ -451,13 +451,34 @@ testthat::test_that("Layer 1 (mixedmod): exact lmer parity (REML/ML, ICC, design
   testthat::expect_equal(icc_row$design_eff, exp_deff, tolerance = 1e-6)
   testthat::expect_gt(icc_row$r2_cond, icc_row$r2_marg)
 
-  # Fixed effects parity
-  fe_rows <- r_rs$table("mixedmod_table_fixed")$rows
+  # Fixed effects parity (including Satterthwaite df, t-based p-values, and t-based 95% CIs)
+  fe_tbl <- r_rs$table("mixedmod_table_fixed")
+  fe_rows <- fe_tbl$rows
   fe_ref <- summary(fit_ref)$coefficients
+  testthat::expect_true("df" %in% vapply(fe_tbl$columns, `[[`, character(1L), "key"))
   testthat::expect_equal(fe_rows[[1]]$est, unname(fe_ref[1, 1]), tolerance = 1e-6)
   testthat::expect_equal(fe_rows[[2]]$est, unname(fe_ref[2, 1]), tolerance = 1e-6)
   testthat::expect_equal(fe_rows[[2]]$sterr, unname(fe_ref[2, 2]), tolerance = 1e-6)
   testthat::expect_equal(fe_rows[[2]]$t, unname(fe_ref[2, 3]), tolerance = 1e-6)
+  # Satterthwaite df & t-based p-value / CI consistency (must NOT use normal z / 1.96!)
+  for (row_fe in fe_rows) {
+    testthat::expect_true(is.finite(row_fe$df) && row_fe$df >= 1.0)
+    testthat::expect_equal(row_fe$p, 2.0 * stats::pt(-abs(row_fe$t), df = row_fe$df), tolerance = 1e-12)
+    crit_fe <- stats::qt(0.975, df = row_fe$df)
+    testthat::expect_equal(row_fe$lwr, row_fe$est - crit_fe * row_fe$sterr, tolerance = 1e-10)
+    testthat::expect_equal(row_fe$upr, row_fe$est + crit_fe * row_fe$sterr, tolerance = 1e-10)
+  }
+  # Random-slope predictor x1 has ~K-1 cluster df (<< n-p), so Satterthwaite t p-value is strictly larger than z p-value
+  testthat::expect_lt(fe_rows[[2]]$df, 20.0)
+  testthat::expect_gt(fe_rows[[2]]$p, 2.0 * stats::pnorm(-abs(fe_rows[[2]]$t)))
+  if (requireNamespace("lmerTest", quietly = TRUE)) {
+    lt_ref <- suppressMessages(suppressWarnings(lmerTest::as_lmerModLmerTest(fit_ref)))
+    cf_lt <- summary(lt_ref)$coefficients
+    for (k_fe in seq_len(nrow(cf_lt))) {
+      testthat::expect_equal(fe_rows[[k_fe]]$df, unname(cf_lt[k_fe, "df"]), tolerance = 1e-4)
+      testthat::expect_equal(fe_rows[[k_fe]]$p, unname(cf_lt[k_fe, "Pr(>|t|)"]), tolerance = 1e-4)
+    }
+  }
 
   # Random effects SD & correlation parity
   re_rows <- r_rs$table("mixedmod_table_random")$rows
@@ -833,4 +854,96 @@ testthat::test_that("Layer 3 (debug.csv smoke): all 4 analyses run cleanly on Re
   # Verify zero Rplots.pdf leaked anywhere
   testthat::expect_false(file.exists("Rplots.pdf"))
   testthat::expect_false(file.exists(file.path("..", "..", "Rplots.pdf")))
+})
+
+testthat::test_that("Regression (mixedmod P1): Satterthwaite df, t-based p-values & CIs match lmerTest and resist extreme scale / singularity", {
+  # Small-cluster random-slope design where normal-z p-values are orders of magnitude anti-conservative
+  set.seed(303L)
+  n_clust <- 9L
+  n_per <- 8L
+  cl_id <- factor(rep(paste0("Site_", seq_len(n_clust)), each = n_per))
+  u0 <- stats::rnorm(n_clust, 0, 2.2)
+  u1 <- stats::rnorm(n_clust, 0, 0.95)
+  x1 <- stats::rnorm(n_clust * n_per, 0, 1.5)
+  arm <- factor(rep(c("Beta", "Alpha"), length.out = n_clust * n_per), levels = c("Beta", "Alpha"))
+  y <- 25.0 + 1.8 * x1 + 1.5 * (arm == "Alpha") + u0[cl_id] + u1[cl_id] * x1 + stats::rnorm(n_clust * n_per, 0, 1.2)
+  df_s <- data.frame(y = y, x1 = x1, arm = arm, site = cl_id, stringsAsFactors = FALSE)
+
+  r_reml <- jaspNg::jasp_test_run(mixedmod, data = df_s, options = list(
+    dependent = "y", variables = list("x1", "arm"), rvariables = "site",
+    interactions = list(
+      list(components = list("x1"), randeff2 = TRUE),
+      list(components = list("arm"), randeff2 = FALSE)
+    ),
+    reml = TRUE, fixeff = TRUE, randeff = FALSE, model = FALSE, univariates = FALSE
+  ))
+  fe_reml <- r_reml$table("mixedmod_table_fixed")$rows
+
+  # Normal z approximation would severely understate p for the random-slope predictor x1
+  z_p_x1 <- 2.0 * stats::pnorm(-abs(fe_reml[[2]]$t))
+  testthat::expect_lt(fe_reml[[2]]$df, 12.0)
+  testthat::expect_gt(fe_reml[[2]]$p, 10.0 * z_p_x1)
+
+  # Exact parity against lmerTest::lmer (REML and ML)
+  if (requireNamespace("lmerTest", quietly = TRUE)) {
+    lt_reml <- suppressMessages(suppressWarnings(
+      lmerTest::lmer(y ~ x1 + arm + (1 + x1 | site), data = df_s, REML = TRUE)
+    ))
+    cf_reml <- summary(lt_reml)$coefficients
+    for (i in seq_len(nrow(cf_reml))) {
+      testthat::expect_equal(fe_reml[[i]]$df, unname(cf_reml[i, "df"]), tolerance = 1e-4)
+      testthat::expect_equal(fe_reml[[i]]$p, unname(cf_reml[i, "Pr(>|t|)"]), tolerance = 1e-4)
+      crit_i <- stats::qt(0.975, df = unname(cf_reml[i, "df"]))
+      testthat::expect_equal(fe_reml[[i]]$lwr, unname(cf_reml[i, "Estimate"]) - crit_i * unname(cf_reml[i, "Std. Error"]), tolerance = 1e-4)
+      testthat::expect_equal(fe_reml[[i]]$upr, unname(cf_reml[i, "Estimate"]) + crit_i * unname(cf_reml[i, "Std. Error"]), tolerance = 1e-4)
+    }
+
+    r_ml <- jaspNg::jasp_test_run(mixedmod, data = df_s, options = list(
+      dependent = "y", variables = list("x1", "arm"), rvariables = "site",
+      interactions = list(
+        list(components = list("x1"), randeff2 = TRUE),
+        list(components = list("arm"), randeff2 = FALSE)
+      ),
+      reml = FALSE, fixeff = TRUE, randeff = FALSE, model = FALSE, univariates = FALSE
+    ))
+    fe_ml <- r_ml$table("mixedmod_table_fixed")$rows
+    lt_ml <- suppressMessages(suppressWarnings(
+      lmerTest::lmer(y ~ x1 + arm + (1 + x1 | site), data = df_s, REML = FALSE)
+    ))
+    cf_ml <- summary(lt_ml)$coefficients
+    for (i in seq_len(nrow(cf_ml))) {
+      testthat::expect_equal(fe_ml[[i]]$df, unname(cf_ml[i, "df"]), tolerance = 1e-4)
+      testthat::expect_equal(fe_ml[[i]]$p, unname(cf_ml[i, "Pr(>|t|)"]), tolerance = 1e-4)
+    }
+  }
+
+  # Scale invariance: multiplying y by 1e6 leaves df, t, and p invariant
+  df_big <- df_s
+  df_big$y <- df_big$y * 1e6
+  r_big <- jaspNg::jasp_test_run(mixedmod, data = df_big, options = list(
+    dependent = "y", variables = list("x1", "arm"), rvariables = "site",
+    interactions = list(
+      list(components = list("x1"), randeff2 = TRUE),
+      list(components = list("arm"), randeff2 = FALSE)
+    ),
+    reml = TRUE, fixeff = TRUE, randeff = FALSE, model = FALSE, univariates = FALSE
+  ))
+  fe_big <- r_big$table("mixedmod_table_fixed")$rows
+  for (i in seq_along(fe_reml)) {
+    testthat::expect_equal(fe_big[[i]]$df, fe_reml[[i]]$df, tolerance = 1e-4)
+    testthat::expect_equal(fe_big[[i]]$t,  fe_reml[[i]]$t,  tolerance = 1e-5)
+    testthat::expect_equal(fe_big[[i]]$p,  fe_reml[[i]]$p,  tolerance = 1e-4)
+  }
+
+  # Singular fit (pure i.i.d. noise -> cluster variance ~ 0) returns finite residual df cleanly
+  set.seed(123L)
+  df_sing <- data.frame(y = stats::rnorm(60L), x = stats::rnorm(60L), g = factor(rep(1:6, each = 10L)))
+  r_sing <- jaspNg::jasp_test_run(mixedmod, data = df_sing, options = list(
+    dependent = "y", variables = list("x"), rvariables = "g",
+    fixeff = TRUE, randeff = FALSE, model = FALSE, univariates = FALSE
+  ))
+  fe_sing <- r_sing$table("mixedmod_table_fixed")$rows
+  testthat::expect_equal(fe_sing[[1]]$df, 58.0, tolerance = 1e-3)
+  testthat::expect_equal(fe_sing[[2]]$df, 58.0, tolerance = 1e-3)
+  testthat::expect_true(all(vapply(fe_sing, function(r) is.finite(r$p) && r$p >= 0 && r$p <= 1, logical(1L))))
 })
