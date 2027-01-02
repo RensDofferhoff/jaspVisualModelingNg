@@ -947,3 +947,111 @@ testthat::test_that("Regression (mixedmod P1): Satterthwaite df, t-based p-value
   testthat::expect_equal(fe_sing[[2]]$df, 58.0, tolerance = 1e-3)
   testthat::expect_true(all(vapply(fe_sing, function(r) is.finite(r$p) && r$p >= 0 && r$p <= 1, logical(1L))))
 })
+
+testthat::test_that("Wave 1 P0 regression: mixedmod facets 2nd predictor (continuous bins & categorical levels) with stratified cluster sampling and CAS reuse", {
+  set.seed(302L)
+  sites <- paste0("Site_", c("I", "H", "G", "F", "E", "D", "C", "B", "A"))
+  arms <- c("Placebo", "Standard", "Active")
+  site_re <- stats::setNames(stats::rnorm(length(sites), 0, 2.5), sites)
+  n_per <- 8L
+  site_col <- factor(rep(sites, each = n_per), levels = sites)
+  arm_col <- factor(sample(arms, length(site_col), replace = TRUE), levels = arms)
+  dose_col <- stats::runif(length(site_col), -3.0, 3.0)
+  arm_eff <- c(Placebo = 0.0, Standard = 2.0, Active = 4.2)[as.character(arm_col)]
+  y_score <- 20.0 + unname(arm_eff) + 2.2 * dose_col + unname(site_re[as.character(site_col)]) + stats::rnorm(length(site_col), 0, 1.0)
+  df_mm <- data.frame(y_score = y_score, arm = arm_col, dose = dose_col, site = site_col)
+
+  cas_dir <- tempfile("vm_mm_facet_cas_")
+  on.exit(unlink(cas_dir, recursive = TRUE, force = TRUE), add = TRUE)
+  cas <- jaspNg::jasp_local_disk_cas(cas_dir)
+
+  # 1. Categorical X (`arm`) + continuous 2nd predictor (`dose`) -> 3 `hconcat` column panels
+  r_cd <- jaspNg::jasp_test_run(
+    mixedmod, data = df_mm, cache = cas, cas_threshold_ms = 0,
+    options = list(
+      dependent = "y_score", variables = list("arm", "dose"), rvariables = "site",
+      interactions = list(
+        list(components = list("arm"), randeff2 = FALSE),
+        list(components = list("dose"), randeff2 = FALSE)
+      ),
+      fixeff = TRUE, randeff = FALSE, model = TRUE, univariates = FALSE, nsamp = 5L
+    )
+  )
+  jaspNg::expect_valid_document(r_cd$document)
+  jaspNg::expect_no_leaked_tokens(r_cd$document, check_ids = TRUE)
+  testthat::expect_equal(r_cd$stats$misses_skipped_unserializable, 0L)
+
+  plt_cd <- Filter(function(n) identical(n$id, "mixedmod_model_plot"), r_cd$document$nodes)[[1L]]
+  spec_cd <- plt_cd$spec
+  testthat::expect_true(!is.null(spec_cd$hconcat) && length(spec_cd$hconcat) == 3L)
+  titles <- vapply(spec_cd$hconcat, function(p) p$title %||% "", character(1L))
+  testthat::expect_true(all(startsWith(titles, "dose: ")))
+  testthat::expect_identical(spec_cd$resolve$scale$color, "shared")
+  testthat::expect_identical(spec_cd$resolve$legend$color, "shared")
+
+  # Population fixed-effect predictions must increase strictly across the 3 dose panels
+  pop_means <- vapply(spec_cd$hconcat, function(p) {
+    pt_ly <- Filter(function(ly) identical(ly$mark$type, "point"), p$layer)[[1L]]
+    vals <- pt_ly$data$values
+    if (is.data.frame(vals)) {
+      mean(as.numeric(vals$y))
+    } else {
+      mean(vapply(vals, function(row) as.numeric(row$y), numeric(1L)))
+    }
+  }, numeric(1L))
+  testthat::expect_true(pop_means[1L] < pop_means[2L] && pop_means[2L] < pop_means[3L])
+
+  # Toggling `nsamp` must reuse cached `.fit_mixedmod_step` with 0 unserializable misses
+  r_cd2 <- jaspNg::jasp_test_run(
+    mixedmod, data = df_mm, cache = cas, cas_threshold_ms = 0,
+    options = list(
+      dependent = "y_score", variables = list("arm", "dose"), rvariables = "site",
+      interactions = list(
+        list(components = list("arm"), randeff2 = FALSE),
+        list(components = list("dose"), randeff2 = FALSE)
+      ),
+      fixeff = TRUE, randeff = FALSE, model = TRUE, univariates = FALSE, nsamp = 3L
+    )
+  )
+  testthat::expect_equal(r_cd2$stats$misses_skipped_unserializable, 0L)
+  testthat::expect_gte(r_cd2$stats$hits, 1L)
+
+  # 2. Continuous X (`dose`) + categorical 2nd predictor (`arm`) -> 3 `hconcat` panels by `arm`
+  r_na <- jaspNg::jasp_test_run(
+    mixedmod, data = df_mm,
+    options = list(
+      dependent = "y_score", variables = list("dose", "arm"), rvariables = "site",
+      interactions = list(
+        list(components = list("dose"), randeff2 = FALSE),
+        list(components = list("arm"), randeff2 = FALSE)
+      ),
+      fixeff = TRUE, randeff = FALSE, model = TRUE, univariates = FALSE, nsamp = 4L
+    )
+  )
+  plt_na <- Filter(function(n) identical(n$id, "mixedmod_model_plot"), r_na$document$nodes)[[1L]]
+  testthat::expect_equal(length(plt_na$spec$hconcat), 3L)
+  testthat::expect_identical(
+    vapply(plt_na$spec$hconcat, function(p) p$title %||% "", character(1L)),
+    c("arm: Placebo", "arm: Standard", "arm: Active")
+  )
+
+  # Strict VL6 compilation + shared legend verification for both faceted mixedmod plots
+  .compile_vl6_strict(
+    list(
+      list(label = "mm_facet_cat_dose", id = "mixedmod_model_plot", spec = plt_cd$spec),
+      list(label = "mm_facet_num_arm",  id = "mixedmod_model_plot", spec = plt_na$spec)
+    ),
+    require_legend_labels = c("mm_facet_cat_dose", "mm_facet_num_arm")
+  )
+
+  # 3. Stratified cluster sampling covers nested designs (clusters nested inside panels)
+  sel_nested <- jaspVisualModelingNg:::.vm_select_stratified_clusters(
+    all_lvls      = c("C1", "C2", "C3", "C4", "C5", "C6"),
+    clusters_all  = c("C1", "C2", "C3", "C4", "C5", "C6"),
+    panel_keys    = c("__all__|P1", "__all__|P1", "__all__|P1", "__all__|P2", "__all__|P2", "__all__|P2"),
+    ordered_pkeys = c("__all__|P1", "__all__|P2"),
+    nsamp         = 2L
+  )
+  testthat::expect_true(any(sel_nested %in% c("C1", "C2", "C3")))
+  testthat::expect_true(any(sel_nested %in% c("C4", "C5", "C6")))
+})

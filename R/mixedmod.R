@@ -331,7 +331,7 @@ MixedmodOptions <- jaspNg::jasp_options(
       sig_resid <- as.numeric(attr(vc_obj, "sc"))
       re_rows[[length(re_rows) + 1L]] <- list(source = "Residual", param = "", var = sig_resid^2, std = sig_resid, corr = "")
 
-      # ── Precompute Plot Trajectories for ALL Clusters (so `nsamp` changes hit CAS!) ──
+      # ── Precompute Plot Trajectories for ALL Clusters & Panels (so `nsamp` changes hit CAS!) ──
       base_row <- .vm_reference_row(df_mod, valid_vars, amap, numeric_cols, level_orders)
       plot_data <- list(
         y_all = y_vec, clusters_all = as.character(df_mod[[g_safe]]),
@@ -345,23 +345,97 @@ MixedmodOptions <- jaspNg::jasp_options(
         plot_data$pop_intercept <- as.numeric(lme4::fixef(fit)["(Intercept)"])
         plot_data$cluster_intercepts <- re_blups
       } else {
+        # Classic Flexplot `make_formula_mixed`: v1 -> x, rvar -> color/lines, v2 -> col panels, v3 -> row panels
         x_var <- valid_vars[1L]; x_safe <- amap$to_safe[[x_var]]; x_is_num <- isTRUE(numeric_cols[[x_var]])
-        plot_data$has_x <- TRUE; plot_data$x_is_num <- x_is_num; plot_data$x_label <- display_names[[x_var]]
+        col_var <- if (length(valid_vars) >= 2L) valid_vars[2L] else ""
+        row_var <- if (length(valid_vars) >= 3L) valid_vars[3L] else ""
+
+        panel_info <- function(v_nm) {
+          if (!nzchar(v_nm)) {
+            return(list(values = rep("__all__", nrow(df_mod)), labels = "__all__", reps = list(`__all__` = NULL), is_num = FALSE, title = ""))
+          }
+          vs <- amap$to_safe[[v_nm]]
+          if (isTRUE(numeric_cols[[v_nm]])) {
+            bn <- jaspGraphsNg::jg_bin_continuous(as.numeric(df_mod[[vs]]), n_bins = 3L)
+            reps <- stats::setNames(lapply(bn$labels, function(bl) {
+              sub_v <- as.numeric(df_mod[[vs]])[bn$values == bl]
+              if (length(sub_v) > 0L) mean(sub_v) else mean(as.numeric(df_mod[[vs]]))
+            }), bn$labels)
+            return(list(values = bn$values, labels = bn$labels, reps = reps, is_num = TRUE, title = display_names[[v_nm]]))
+          }
+          lvls_p <- level_orders[[v_nm]]
+          list(values = as.character(df_mod[[vs]]), labels = lvls_p,
+               reps = stats::setNames(as.list(lvls_p), lvls_p), is_num = FALSE, title = display_names[[v_nm]])
+        }
+
+        c_info <- panel_info(col_var)
+        r_info <- panel_info(row_var)
+
+        plot_data$has_x      <- TRUE
+        plot_data$x_is_num   <- x_is_num
+        plot_data$x_label    <- display_names[[x_var]]
+        plot_data$col_var    <- col_var
+        plot_data$col_title  <- c_info$title
+        plot_data$col_vals   <- c_info$values
+        plot_data$col_levels <- c_info$labels
+        plot_data$row_var    <- row_var
+        plot_data$row_title  <- r_info$title
+        plot_data$row_vals   <- r_info$values
+        plot_data$row_levels <- r_info$labels
+
         if (x_is_num) {
           x_all <- as.numeric(df_mod[[x_safe]])
-          x_grid <- seq(min(x_all), max(x_all), length.out = 60L)
-          nd_pop <- base_row[rep(1L, length(x_grid)), , drop = FALSE]; nd_pop[[x_safe]] <- x_grid
-          plot_data$x_all <- x_all; plot_data$x_grid <- x_grid
+          x_grid_global <- seq(min(x_all), max(x_all), length.out = 60L)
+          plot_data$x_all <- x_all
+          plot_data$x_grid <- x_grid_global
         } else {
           x_lvls <- level_orders[[x_var]]
-          nd_pop <- base_row[rep(1L, length(x_lvls)), , drop = FALSE]; nd_pop[[x_safe]] <- factor(x_lvls, levels = x_lvls)
-          plot_data$x_all <- as.character(df_mod[[x_safe]]); plot_data$x_levels <- x_lvls
+          plot_data$x_all <- as.character(df_mod[[x_safe]])
+          plot_data$x_levels <- x_lvls
         }
-        plot_data$pop_curve <- as.numeric(stats::predict(fit, newdata = nd_pop, re.form = NA))
-        plot_data$cluster_curves <- stats::setNames(lapply(cluster_lvls, function(cl) {
-          nd_c <- nd_pop; nd_c[[g_safe]] <- factor(rep(cl, nrow(nd_pop)), levels = cluster_lvls)
-          as.numeric(stats::predict(fit, newdata = nd_c, re.form = NULL))
-        }), cluster_lvls)
+
+        set_panel_col <- function(nd, v_nm, info, lbl) {
+          if (!nzchar(v_nm)) return(nd)
+          vs <- amap$to_safe[[v_nm]]
+          nd[[vs]] <- if (isTRUE(info$is_num)) {
+            rep(as.numeric(info$reps[[lbl]]), nrow(nd))
+          } else {
+            factor(rep(lbl, nrow(nd)), levels = level_orders[[v_nm]])
+          }
+          nd
+        }
+
+        panels_out <- list()
+        for (rl in r_info$labels) {
+          for (cl in c_info$labels) {
+            pkey <- paste(rl, cl, sep = "|")
+            idx_p <- which(r_info$values == rl & c_info$values == cl)
+            if (x_is_num) {
+              x_grid_p <- if (length(idx_p) >= 2L && max(x_all[idx_p]) > min(x_all[idx_p])) {
+                seq(min(x_all[idx_p]), max(x_all[idx_p]), length.out = 60L)
+              } else {
+                x_grid_global
+              }
+              nd_pop <- base_row[rep(1L, length(x_grid_p)), , drop = FALSE]
+              nd_pop[[x_safe]] <- x_grid_p
+            } else {
+              x_grid_p <- NULL
+              nd_pop <- base_row[rep(1L, length(x_lvls)), , drop = FALSE]
+              nd_pop[[x_safe]] <- factor(x_lvls, levels = x_lvls)
+            }
+            nd_pop <- set_panel_col(nd_pop, col_var, c_info, cl)
+            nd_pop <- set_panel_col(nd_pop, row_var, r_info, rl)
+
+            pop_c <- as.numeric(stats::predict(fit, newdata = nd_pop, re.form = NA))
+            cl_c <- stats::setNames(lapply(cluster_lvls, function(c_nm) {
+              nd_c <- nd_pop
+              nd_c[[g_safe]] <- factor(rep(c_nm, nrow(nd_pop)), levels = cluster_lvls)
+              as.numeric(stats::predict(fit, newdata = nd_c, re.form = NULL))
+            }), cluster_lvls)
+            panels_out[[pkey]] <- list(x_grid = x_grid_p, pop_curve = pop_c, cluster_curves = cl_c)
+          }
+        }
+        plot_data$panels <- panels_out
       }
 
       list(

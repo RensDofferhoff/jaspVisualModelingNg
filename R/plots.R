@@ -415,7 +415,47 @@
   )
 }
 
-# ── 5. Mixed Model Cluster-Sampled Visualization ─────────────────────────────
+# ── 5. Mixed Model Cluster-Sampled Visualization (with Classic Flexplot Faceting) ──
+
+.vm_select_stratified_clusters <- function(all_lvls, clusters_all, panel_keys, ordered_pkeys, nsamp) {
+  n_samp_eff <- max(1L, min(as.integer(nsamp), length(all_lvls)))
+  if (length(all_lvls) <= n_samp_eff) return(all_lvls)
+
+  even_pick <- function(pool, k) {
+    if (length(pool) <= k) return(pool)
+    if (k == 1L) return(pool[1L])
+    pool[unique(as.integer(round(seq(1, length(pool), length.out = k))))]
+  }
+
+  base_sel <- even_pick(all_lvls, n_samp_eff)
+  if (length(ordered_pkeys) <= 1L) return(base_sel)
+
+  panel_clusters <- list()
+  for (pk in ordered_pkeys) {
+    present <- unique(clusters_all[panel_keys == pk])
+    if (length(present) > 0L) {
+      panel_clusters[[length(panel_clusters) + 1L]] <- all_lvls[all_lvls %in% present]
+    }
+  }
+  if (length(panel_clusters) == 0L) return(base_sel)
+
+  if (all(vapply(panel_clusters, function(pc) any(pc %in% base_sel), logical(1L)))) {
+    return(base_sel)
+  }
+
+  per_panel <- max(1L, as.integer(n_samp_eff %/% length(panel_clusters)))
+  picked <- character(0)
+  for (pc in panel_clusters) {
+    unseen <- setdiff(pc, picked)
+    cand <- if (length(unseen) > 0L) unseen else pc
+    picked <- unique(c(picked, even_pick(cand, per_panel)))
+  }
+  if (length(picked) < n_samp_eff) {
+    rem <- setdiff(all_lvls, picked)
+    picked <- unique(c(picked, even_pick(rem, n_samp_eff - length(picked))))
+  }
+  all_lvls[all_lvls %in% picked][seq_len(min(n_samp_eff, sum(all_lvls %in% picked)))]
+}
 
 .vm_build_mixed_model_plot <- function(plot_data, nsamp = 3L, alpha = 0.4,
                                        jitx = 0.1, jity = 0.0,
@@ -426,34 +466,22 @@
   rids <- as.integer(plot_data$row_ids)
   y_label <- plot_data$y_label; r_label <- plot_data$r_label
 
-  n_samp_eff <- max(1L, min(as.integer(nsamp), length(all_lvls)))
-  sel_clusters <- if (length(all_lvls) <= n_samp_eff) {
-    all_lvls
-  } else {
-    all_lvls[unique(as.integer(round(seq(1, length(all_lvls), length.out = n_samp_eff))))]
-  }
-  sel_idx <- which(clusters_all %in% sel_clusters)
-  c_enc <- jaspGraphsNg::vl_n(
-    "cluster", title = r_label, sort = sel_clusters,
-    scale  = jaspGraphsNg::jg_discrete_color_scale(sel_clusters, "GGplot Default"),
-    legend = jaspGraphsNg::vl_legend(title = r_label)
-  )
-
   y_min <- min(y_all, na.rm = TRUE); y_max <- max(y_all, na.rm = TRUE)
   y_span <- if (y_max > y_min) (y_max - y_min) else 1.0
   y_scale <- jaspGraphsNg::vl_scale(domain = c(y_min - 0.08 * y_span, y_max + 0.08 * y_span), zero = FALSE)
   y_enc <- jaspGraphsNg::vl_q("y", title = y_label, scale = y_scale)
 
-  finish <- function(layers) {
-    ch <- jaspGraphsNg::vl_layer(layers) |>
-      jaspGraphsNg::vl_resolve_scale(color = "shared") |>
-      jaspGraphsNg::vl_resolve_legend(color = "shared") |>
-      jaspGraphsNg::vl_properties(width = as.integer(width), height = as.integer(height))
-    list(chart = ch, width = as.integer(width), height = as.integer(height), n_shown = length(sel_clusters))
-  }
-
   # Case A: Random-intercept-only (0 fixed predictors)
   if (!isTRUE(plot_data$has_x)) {
+    sel_clusters <- .vm_select_stratified_clusters(
+      all_lvls, clusters_all, rep("__all__|__all__", length(clusters_all)), "__all__|__all__", nsamp
+    )
+    sel_idx <- which(clusters_all %in% sel_clusters)
+    c_enc <- jaspGraphsNg::vl_n(
+      "cluster", title = r_label, sort = sel_clusters,
+      scale  = jaspGraphsNg::jg_discrete_color_scale(sel_clusters, "GGplot Default"),
+      legend = jaspGraphsNg::vl_legend(title = r_label)
+    )
     dx <- .vm_discrete_x(sel_clusters, r_label)
     x_enc <- jaspGraphsNg::vl_q("x", axis = dx$axis, scale = dx$scale, title = r_label)
     jaspNg::jasp_with_seed(42L, {
@@ -468,7 +496,7 @@
     bdf <- data.frame(x = seq.int(0L, length.out = length(sel_clusters)),
                       y = as.numeric(plot_data$cluster_intercepts[sel_clusters]),
                       cluster = sel_clusters, stringsAsFactors = FALSE)
-    return(finish(list(
+    ch <- jaspGraphsNg::vl_layer(list(
       .vm_points_layer(pdf, x_enc, y_enc, c_enc, list(
         jaspGraphsNg::vl_tooltip("_row_id:Q", title = "Row"),
         jaspGraphsNg::vl_tooltip("cluster:N", title = r_label),
@@ -483,7 +511,59 @@
           jaspGraphsNg::vl_tooltip("cluster:N", title = r_label),
           jaspGraphsNg::vl_tooltip("y:Q", format = ".3f", title = "Cluster Mean (BLUP)")
         ))
-    )))
+    )) |>
+      jaspGraphsNg::vl_resolve_scale(color = "shared") |>
+      jaspGraphsNg::vl_resolve_legend(color = "shared") |>
+      jaspGraphsNg::vl_properties(width = as.integer(width), height = as.integer(height))
+    return(list(chart = ch, width = as.integer(width), height = as.integer(height), n_shown = length(sel_clusters)))
+  }
+
+  col_var    <- plot_data$col_var %||% ""
+  col_title  <- plot_data$col_title %||% ""
+  col_vals   <- as.character(plot_data$col_vals %||% rep("__all__", length(y_all)))
+  col_levels <- as.character(plot_data$col_levels %||% "__all__")
+  row_var    <- plot_data$row_var %||% ""
+  row_title  <- plot_data$row_title %||% ""
+  row_vals   <- as.character(plot_data$row_vals %||% rep("__all__", length(y_all)))
+  row_levels <- as.character(plot_data$row_levels %||% "__all__")
+
+  multi_panel <- (length(col_levels) > 1L) || (length(row_levels) > 1L)
+  eff_sel <- !multi_panel
+  ordered_pkeys <- unlist(lapply(row_levels, function(rl) paste(rl, col_levels, sep = "|")), use.names = FALSE)
+  row_pkeys <- paste(row_vals, col_vals, sep = "|")
+
+  sel_clusters <- .vm_select_stratified_clusters(all_lvls, clusters_all, row_pkeys, ordered_pkeys, nsamp)
+  c_enc <- jaspGraphsNg::vl_n(
+    "cluster", title = r_label, sort = sel_clusters,
+    scale  = jaspGraphsNg::jg_discrete_color_scale(sel_clusters, "GGplot Default"),
+    legend = jaspGraphsNg::vl_legend(title = r_label)
+  )
+
+  cell_w <- if (!multi_panel) as.integer(width) else max(220L, min(320L, as.integer(width %/% max(1L, length(col_levels)))))
+  cell_h <- if (!multi_panel) as.integer(height) else max(200L, min(320L, as.integer(height %/% max(1L, length(row_levels)))))
+
+  panel_title_str <- function(cl, rl) {
+    parts <- c(if (nzchar(col_var)) sprintf("%s: %s", col_title, cl),
+               if (nzchar(row_var)) sprintf("%s: %s", row_title, rl))
+    if (length(parts) > 0L) paste(parts, collapse = " | ") else ""
+  }
+
+  get_panel_pred <- function(rl, cl) {
+    pkey <- paste(rl, cl, sep = "|")
+    if (!is.null(plot_data$panels) && pkey %in% names(plot_data$panels)) {
+      return(plot_data$panels[[pkey]])
+    }
+    list(x_grid = plot_data$x_grid, pop_curve = plot_data$pop_curve, cluster_curves = plot_data$cluster_curves)
+  }
+
+  finalize_mixed <- function(vrows) {
+    ch <- if (length(vrows) > 1L) jaspGraphsNg::vl_vconcat(vrows, spacing = 12L) else vrows[[1L]]
+    ch <- ch |>
+      jaspGraphsNg::vl_resolve_scale(color = "shared") |>
+      jaspGraphsNg::vl_resolve_legend(color = "shared")
+    out_w <- if (!multi_panel) as.integer(width) else cell_w * length(col_levels) + 80L
+    out_h <- if (!multi_panel) as.integer(height) else cell_h * length(row_levels) + 60L
+    list(chart = ch, width = out_w, height = out_h, n_shown = length(sel_clusters))
   }
 
   x_label <- plot_data$x_label
@@ -494,80 +574,143 @@
     x_span <- if (x_max > x_min) (x_max - x_min) else 1.0
     x_enc <- jaspGraphsNg::vl_q("x", title = x_label,
                                 scale = jaspGraphsNg::vl_scale(domain = c(x_min - 0.05 * x_span, x_max + 0.05 * x_span), zero = FALSE))
+
+    vrows <- list()
     jaspNg::jasp_with_seed(42L, {
-      jx <- if (jitx > 0.0) stats::runif(length(sel_idx), -jitx * 0.08 * x_span, jitx * 0.08 * x_span) else numeric(length(sel_idx))
-      jy <- if (jity > 0.0) stats::runif(length(sel_idx), -jity * 0.08 * y_span, jity * 0.08 * y_span) else numeric(length(sel_idx))
+      for (rl in row_levels) {
+        hcells <- list()
+        for (cl in col_levels) {
+          idx_p_sel <- which(row_vals == rl & col_vals == cl & clusters_all %in% sel_clusters)
+          active_cl <- if (multi_panel) sel_clusters[sel_clusters %in% unique(clusters_all[idx_p_sel])] else sel_clusters
+          if (length(active_cl) == 0L) active_cl <- sel_clusters
+
+          pp <- get_panel_pred(rl, cl)
+          xg_p <- as.numeric(pp$x_grid)
+          layers_p <- list()
+
+          if (length(idx_p_sel) > 0L) {
+            jx <- if (jitx > 0.0) stats::runif(length(idx_p_sel), -jitx * 0.08 * x_span, jitx * 0.08 * x_span) else numeric(length(idx_p_sel))
+            jy <- if (jity > 0.0) stats::runif(length(idx_p_sel), -jity * 0.08 * y_span, jity * 0.08 * y_span) else numeric(length(idx_p_sel))
+            pdf <- data.frame(
+              x = x_all[idx_p_sel] + jx, y = y_all[idx_p_sel] + jy,
+              raw_x = x_all[idx_p_sel], raw_y = y_all[idx_p_sel], cluster = clusters_all[idx_p_sel],
+              check.names = FALSE, stringsAsFactors = FALSE
+            )
+            tt <- list(
+              jaspGraphsNg::vl_tooltip("cluster:N", title = r_label),
+              jaspGraphsNg::vl_tooltip("raw_x:Q", format = ".3f", title = x_label),
+              jaspGraphsNg::vl_tooltip("raw_y:Q", format = ".3f", title = y_label)
+            )
+            if (eff_sel) {
+              pdf[["_row_id"]] <- rids[idx_p_sel]
+              tt <- c(list(jaspGraphsNg::vl_tooltip("_row_id:Q", title = "Row")), tt)
+            }
+            layers_p[[length(layers_p) + 1L]] <- .vm_points_layer(
+              pdf, x_enc, y_enc, c_enc, tt, selectable = eff_sel, alpha = alpha, size_sel = 42, size_plain = 34
+            )
+          }
+
+          l_parts <- Filter(Negate(is.null), lapply(active_cl, function(c_nm) {
+            yc <- pp$cluster_curves[[c_nm]]
+            if (is.null(yc)) NULL else data.frame(x = xg_p, y = as.numeric(yc), cluster = rep(c_nm, length(xg_p)), stringsAsFactors = FALSE)
+          }))
+          if (length(l_parts) > 0L) {
+            layers_p[[length(layers_p) + 1L]] <- jaspGraphsNg::vl_chart(do.call(rbind, l_parts)) |>
+              jaspGraphsNg::vl_mark_line(strokeDash = c(5, 3), strokeWidth = 1.8, opacity = 0.9, clip = TRUE) |>
+              jaspGraphsNg::vl_encode(x = x_enc, y = y_enc, color = c_enc)
+          }
+          pop_df <- data.frame(x = xg_p, y = as.numeric(pp$pop_curve))
+          layers_p[[length(layers_p) + 1L]] <- jaspGraphsNg::vl_chart(pop_df) |>
+            jaspGraphsNg::vl_mark_line(strokeWidth = 2.8, color = "#111111", clip = TRUE) |>
+            jaspGraphsNg::vl_encode(x = x_enc, y = y_enc)
+
+          pch <- jaspGraphsNg::vl_layer(layers_p) |> jaspGraphsNg::vl_properties(width = cell_w, height = cell_h)
+          pt <- panel_title_str(cl, rl)
+          if (nzchar(pt)) pch <- pch |> jaspGraphsNg::vl_properties(title = pt)
+          hcells[[length(hcells) + 1L]] <- pch
+        }
+        vrows[[length(vrows) + 1L]] <- if (length(hcells) > 1L) jaspGraphsNg::vl_hconcat(hcells, spacing = 12L) else hcells[[1L]]
+      }
     })
-    pdf <- data.frame(
-      `_row_id` = rids[sel_idx], x = x_all[sel_idx] + jx, y = y_all[sel_idx] + jy,
-      raw_x = x_all[sel_idx], raw_y = y_all[sel_idx], cluster = clusters_all[sel_idx],
-      check.names = FALSE, stringsAsFactors = FALSE
-    )
-    ldf <- do.call(rbind, Filter(Negate(is.null), lapply(sel_clusters, function(cl) {
-      yc <- plot_data$cluster_curves[[cl]]
-      if (is.null(yc)) NULL else data.frame(x = plot_data$x_grid, y = as.numeric(yc), cluster = rep(cl, length(plot_data$x_grid)), stringsAsFactors = FALSE)
-    })))
-    pop_df <- data.frame(x = plot_data$x_grid, y = as.numeric(plot_data$pop_curve))
-    return(finish(list(
-      .vm_points_layer(pdf, x_enc, y_enc, c_enc, list(
-        jaspGraphsNg::vl_tooltip("_row_id:Q", title = "Row"),
-        jaspGraphsNg::vl_tooltip("cluster:N", title = r_label),
-        jaspGraphsNg::vl_tooltip("raw_x:Q", format = ".3f", title = x_label),
-        jaspGraphsNg::vl_tooltip("raw_y:Q", format = ".3f", title = y_label)
-      ), selectable = TRUE, alpha = alpha, size_sel = 42),
-      jaspGraphsNg::vl_chart(ldf) |>
-        jaspGraphsNg::vl_mark_line(strokeDash = c(5, 3), strokeWidth = 1.8, opacity = 0.9, clip = TRUE) |>
-        jaspGraphsNg::vl_encode(x = x_enc, y = y_enc, color = c_enc),
-      jaspGraphsNg::vl_chart(pop_df) |>
-        jaspGraphsNg::vl_mark_line(strokeWidth = 2.8, color = "#111111", clip = TRUE) |>
-        jaspGraphsNg::vl_encode(x = x_enc, y = y_enc)
-    )))
+    return(finalize_mixed(vrows))
   }
 
   # Case C: Categorical primary fixed predictor
   x_lvls <- as.character(plot_data$x_levels); x_vals <- as.character(plot_data$x_all)
   dx <- .vm_discrete_x(x_lvls, x_label)
   x_enc <- jaspGraphsNg::vl_q("x_pos", axis = dx$axis, scale = dx$scale, title = x_label)
-  pt_parts <- list()
+  x_seq <- seq.int(0L, length.out = length(x_lvls))
+
+  vrows <- list()
+  seed_step <- 0L
   jaspNg::jasp_with_seed(42L, {
-    for (xi in seq_along(x_lvls)) {
-      cell_i <- sel_idx[x_vals[sel_idx] == x_lvls[xi]]
-      if (length(cell_i) == 0L) next
-      jx <- jaspGraphsNg::jg_beeswarm_offsets(y_all[cell_i], min(0.28, max(0.02, jitx)), seed = 42L + xi)
-      jy <- if (jity > 0.0) stats::runif(length(cell_i), -jity * 0.08 * y_span, jity * 0.08 * y_span) else numeric(length(cell_i))
-      pt_parts[[length(pt_parts) + 1L]] <- data.frame(
-        `_row_id` = rids[cell_i], x_pos = (xi - 1.0) + jx, x_lbl = rep(x_lvls[xi], length(cell_i)),
-        y = y_all[cell_i] + jy, raw_y = y_all[cell_i], cluster = clusters_all[cell_i],
-        check.names = FALSE, stringsAsFactors = FALSE
-      )
+    for (rl in row_levels) {
+      hcells <- list()
+      for (cl in col_levels) {
+        idx_p_sel <- which(row_vals == rl & col_vals == cl & clusters_all %in% sel_clusters)
+        active_cl <- if (multi_panel) sel_clusters[sel_clusters %in% unique(clusters_all[idx_p_sel])] else sel_clusters
+        if (length(active_cl) == 0L) active_cl <- sel_clusters
+
+        pp <- get_panel_pred(rl, cl)
+        pt_parts <- list()
+        for (xi in seq_along(x_lvls)) {
+          cell_i <- idx_p_sel[x_vals[idx_p_sel] == x_lvls[xi]]
+          if (length(cell_i) == 0L) next
+          seed_step <- seed_step + 1L
+          jx <- jaspGraphsNg::jg_beeswarm_offsets(y_all[cell_i], min(0.28, max(0.02, jitx)), seed = 42L + seed_step)
+          jy <- if (jity > 0.0) stats::runif(length(cell_i), -jity * 0.08 * y_span, jity * 0.08 * y_span) else numeric(length(cell_i))
+          pdf_c <- data.frame(
+            x_pos = (xi - 1.0) + jx, x_lbl = rep(x_lvls[xi], length(cell_i)),
+            y = y_all[cell_i] + jy, raw_y = y_all[cell_i], cluster = clusters_all[cell_i],
+            check.names = FALSE, stringsAsFactors = FALSE
+          )
+          if (eff_sel) pdf_c[["_row_id"]] <- rids[cell_i]
+          pt_parts[[length(pt_parts) + 1L]] <- pdf_c
+        }
+
+        layers_p <- list()
+        if (length(pt_parts) > 0L) {
+          tt <- list(
+            jaspGraphsNg::vl_tooltip("cluster:N", title = r_label),
+            jaspGraphsNg::vl_tooltip("x_lbl:N", title = x_label),
+            jaspGraphsNg::vl_tooltip("raw_y:Q", format = ".3f", title = y_label)
+          )
+          if (eff_sel) tt <- c(list(jaspGraphsNg::vl_tooltip("_row_id:Q", title = "Row")), tt)
+          layers_p[[length(layers_p) + 1L]] <- .vm_points_layer(
+            do.call(rbind, pt_parts), x_enc, y_enc, c_enc, tt, selectable = eff_sel, alpha = alpha, size_sel = 40, size_plain = 34
+          )
+        }
+
+        l_parts <- Filter(Negate(is.null), lapply(active_cl, function(c_nm) {
+          yc <- pp$cluster_curves[[c_nm]]
+          if (is.null(yc)) NULL else data.frame(x_pos = x_seq, x_idx = x_seq, y = as.numeric(yc), cluster = rep(c_nm, length(x_lvls)), stringsAsFactors = FALSE)
+        }))
+        if (length(l_parts) > 0L) {
+          layers_p[[length(layers_p) + 1L]] <- jaspGraphsNg::vl_chart(do.call(rbind, l_parts)) |>
+            jaspGraphsNg::vl_mark_line(strokeDash = c(5, 3), strokeWidth = 1.8, opacity = 0.9, clip = TRUE) |>
+            jaspGraphsNg::vl_encode(x = x_enc, y = y_enc, color = c_enc, order = jaspGraphsNg::vl_q("x_idx"))
+        }
+
+        pop_df <- data.frame(x_pos = x_seq, x_idx = x_seq, x_lbl = x_lvls, y = as.numeric(pp$pop_curve), stringsAsFactors = FALSE)
+        layers_p[[length(layers_p) + 1L]] <- jaspGraphsNg::vl_chart(pop_df) |>
+          jaspGraphsNg::vl_mark_line(strokeWidth = 2.8, color = "#111111", clip = TRUE) |>
+          jaspGraphsNg::vl_encode(x = x_enc, y = y_enc, order = jaspGraphsNg::vl_q("x_idx"))
+        layers_p[[length(layers_p) + 1L]] <- jaspGraphsNg::vl_chart(pop_df) |>
+          jaspGraphsNg::vl_mark_point(filled = TRUE, size = 90, color = "#111111", clip = TRUE) |>
+          jaspGraphsNg::vl_encode(x = x_enc, y = y_enc, tooltip = list(
+            jaspGraphsNg::vl_tooltip("x_lbl:N", title = x_label),
+            jaspGraphsNg::vl_tooltip("y:Q", format = ".3f", title = "Population Fixed Mean")
+          ))
+
+        pch <- jaspGraphsNg::vl_layer(layers_p) |> jaspGraphsNg::vl_properties(width = cell_w, height = cell_h)
+        pt <- panel_title_str(cl, rl)
+        if (nzchar(pt)) pch <- pch |> jaspGraphsNg::vl_properties(title = pt)
+        hcells[[length(hcells) + 1L]] <- pch
+      }
+      vrows[[length(vrows) + 1L]] <- if (length(hcells) > 1L) jaspGraphsNg::vl_hconcat(hcells, spacing = 12L) else hcells[[1L]]
     }
   })
-  x_seq <- seq.int(0L, length.out = length(x_lvls))
-  ldf <- do.call(rbind, Filter(Negate(is.null), lapply(sel_clusters, function(cl) {
-    yc <- plot_data$cluster_curves[[cl]]
-    if (is.null(yc)) NULL else data.frame(x_pos = x_seq, x_idx = x_seq, y = as.numeric(yc), cluster = rep(cl, length(x_lvls)), stringsAsFactors = FALSE)
-  })))
-  pop_df <- data.frame(x_pos = x_seq, x_idx = x_seq, x_lbl = x_lvls, y = as.numeric(plot_data$pop_curve), stringsAsFactors = FALSE)
-  finish(list(
-    .vm_points_layer(do.call(rbind, pt_parts), x_enc, y_enc, c_enc, list(
-      jaspGraphsNg::vl_tooltip("_row_id:Q", title = "Row"),
-      jaspGraphsNg::vl_tooltip("cluster:N", title = r_label),
-      jaspGraphsNg::vl_tooltip("x_lbl:N", title = x_label),
-      jaspGraphsNg::vl_tooltip("raw_y:Q", format = ".3f", title = y_label)
-    ), selectable = TRUE, alpha = alpha, size_sel = 40),
-    jaspGraphsNg::vl_chart(ldf) |>
-      jaspGraphsNg::vl_mark_line(strokeDash = c(5, 3), strokeWidth = 1.8, opacity = 0.9, clip = TRUE) |>
-      jaspGraphsNg::vl_encode(x = x_enc, y = y_enc, color = c_enc, order = jaspGraphsNg::vl_q("x_idx")),
-    jaspGraphsNg::vl_chart(pop_df) |>
-      jaspGraphsNg::vl_mark_line(strokeWidth = 2.8, color = "#111111", clip = TRUE) |>
-      jaspGraphsNg::vl_encode(x = x_enc, y = y_enc, order = jaspGraphsNg::vl_q("x_idx")),
-    jaspGraphsNg::vl_chart(pop_df) |>
-      jaspGraphsNg::vl_mark_point(filled = TRUE, size = 90, color = "#111111", clip = TRUE) |>
-      jaspGraphsNg::vl_encode(x = x_enc, y = y_enc, tooltip = list(
-        jaspGraphsNg::vl_tooltip("x_lbl:N", title = x_label),
-        jaspGraphsNg::vl_tooltip("y:Q", format = ".3f", title = "Population Fixed Mean")
-      ))
-  ))
+  finalize_mixed(vrows)
 }
 
 # ── 6. Logistic GLM Overlay Probability Plot ─────────────────────────────────
